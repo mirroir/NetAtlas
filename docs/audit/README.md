@@ -46,10 +46,14 @@ de sécurité.
 Le fichier migrations_sha256.txt contient les empreintes
 historiques des migrations SQL 001 à 022.
 
+Le fichier migrations_evolutives_sha256.txt contient les
+empreintes des migrations évolutives à partir de la migration 023.
+
 Depuis la racine du projet :
 
 ```bash
 sha256sum --check --strict docs/audit/migrations_sha256.txt
+sha256sum --check --strict docs/audit/migrations_evolutives_sha256.txt
 ```
 
 Les migrations historiques doivent conserver leur intégrité.
@@ -95,3 +99,39 @@ de son architecture, de ses contrôles automatisés et de
 ses mécanismes de sécurité.
 
 La qualité constitue une exigence permanente du projet.
+
+## 9. Jalon de validation du 1er décembre 2026
+
+La migration évolutive 023 renforce l'intégrité du registre
+des migrations PostgreSQL.
+
+Elle a été validée dans un environnement isolé,
+sans déploiement en production.
+
+| Indicateur | Résultat |
+|---|---:|
+| Migrations historiques préservées | 22 |
+| Migrations évolutives validées en laboratoire | 1 |
+| Empreintes SHA-256 conformes | 23/23 |
+| Tests comportementaux PostgreSQL | 96/96 |
+| Contrôles complémentaires d'intégrité | 17/17 |
+| Scénarios d'atomicité | 4/4 |
+| Scénarios de concurrence | 2/2 |
+| Tests automatisés Python | 1481 |
+| Instructions Python mesurées | 1724 |
+| Instructions non couvertes | 0 |
+| Couverture Python mesurée | 100 % |
+| Tests du gestionnaire de migrations | 613 |
+| Branches conditionnelles du gestionnaire | 274 |
+| Branches partielles | 0 |
+| Couverture ciblée instructions et branches | 100 % |
+| Qualité du code Ruff | Conforme |
+
+La démarche de validation confirme notamment la cohérence
+des références de migration, l'unicité des numéros,
+l'atomicité transactionnelle et la gestion des accès concurrents.
+
+Les résultats concernent le périmètre effectivement testé.
+
+Ils ne constituent ni une certification exhaustive de sécurité,
+ni une autorisation de déploiement en production.

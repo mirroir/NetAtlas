@@ -930,11 +930,24 @@ def test_valider_manifeste_migrations_reel():
         racine / "docs/audit/migrations_sha256.txt",
     )
 
-    assert len(migrations) == len(manifeste) == 22
+    inventaire = classer_migrations(migrations)
+
+    manifeste_evolutif = lire_manifeste_migrations(
+        racine / "docs/audit/migrations_evolutives_sha256.txt",
+    )
+
+    assert len(migrations) == 23
+    assert len(inventaire.historiques) == len(manifeste) == 22
+    assert len(inventaire.evolutives) == len(manifeste_evolutif) == 1
 
     assert valider_manifeste_migrations(
-        migrations,
+        list(inventaire.historiques),
         manifeste,
+    ) is None
+
+    assert valider_manifeste_migrations(
+        list(inventaire.evolutives),
+        manifeste_evolutif,
     ) is None
 
 def construire_perimetre_baseline(tmp_path, numeros):
@@ -1105,9 +1118,22 @@ def test_valider_perimetre_baseline_reel():
         racine / "docs/audit/migrations_sha256.txt",
     )
 
+    inventaire = classer_migrations(migrations)
+
+    assert len(inventaire.historiques) == 22
+
     assert valider_perimetre_baseline(
-        migrations,
+        list(inventaire.historiques),
         manifeste,
+    ) is None
+
+    manifeste_evolutif = lire_manifeste_migrations(
+        racine / "docs/audit/migrations_evolutives_sha256.txt",
+    )
+
+    assert valider_perimetre_evolutif(
+        list(inventaire.evolutives),
+        manifeste_evolutif,
     ) is None
 
 def test_calculer_checksum_lien_symbolique(tmp_path):
@@ -2548,12 +2574,25 @@ def test_revalider_inventaire_migrations_reel():
         racine / "docs/audit/migrations_sha256.txt",
     )
 
+    inventaire = classer_migrations(actuel)
+
     valider_perimetre_baseline(
-        actuel,
+        list(inventaire.historiques),
         manifeste,
     )
 
-    assert len(actuel) == 22
+    manifeste_evolutif = lire_manifeste_migrations(
+        racine / "docs/audit/migrations_evolutives_sha256.txt",
+    )
+
+    valider_perimetre_evolutif(
+        list(inventaire.evolutives),
+        manifeste_evolutif,
+    )
+
+    assert len(inventaire.historiques) == 22
+    assert len(inventaire.evolutives) == 1
+    assert len(actuel) == 23
     assert actuel == initial
     assert actuel is not initial
 
@@ -3326,12 +3365,37 @@ def test_revalider_manifeste_migrations_reel():
         reference,
     )
 
+    classement = classer_migrations(migrations)
+
+    chemin_evolutif = (
+        racine / "docs/audit/migrations_evolutives_sha256.txt"
+    )
+
+    reference_evolutive = capturer_manifeste_migrations(
+        chemin_evolutif,
+    )
+
+    actuel_evolutif = revalider_manifeste_migrations(
+        chemin_evolutif,
+        reference_evolutive,
+    )
+
     valider_perimetre_baseline(
-        migrations,
+        list(classement.historiques),
         dict(actuel.entrees),
     )
 
-    assert len(migrations) == 22
+    valider_perimetre_evolutif(
+        list(classement.evolutives),
+        dict(actuel_evolutif.entrees),
+    )
+
+    assert len(migrations) == 23
+    assert len(classement.historiques) == 22
+    assert len(classement.evolutives) == 1
+    assert len(actuel_evolutif.entrees) == 1
+    assert actuel_evolutif == reference_evolutive
+    assert actuel_evolutif is not reference_evolutive
     assert len(actuel.entrees) == 22
     assert actuel == reference
     assert actuel is not reference
@@ -3988,10 +4052,15 @@ def test_construire_plan_baseline_historique_reel():
         / "migrations_sha256.txt"
     )
 
+    chemin_evolutif = (
+        racine / "docs/audit/migrations_evolutives_sha256.txt"
+    )
+
     plan = construire_plan_baseline(
         repertoire,
         chemin_manifeste,
         [],
+        chemin_manifeste_evolutif=chemin_evolutif,
     )
 
     assert plan.statut == "a_inscrire"
@@ -4021,6 +4090,30 @@ def test_construire_plan_baseline_historique_reel():
         f"{entree.migration_key}.sql": entree.checksum_sha256
         for entree in plan.inscriptions
     } == dict(plan.manifeste.entrees)
+
+    assert len(plan.migrations_evolutives) == 1
+    assert plan.migrations_evolutives[0].numero == 23
+    assert plan.migrations_evolutives[0].nom == (
+        "023_secure_schema_migrations.sql"
+    )
+
+    assert plan.manifeste_evolutif is not None
+    assert plan.manifeste_evolutif.chemin == chemin_evolutif
+    assert plan.manifeste_evolutif.checksum_sha256 == (
+        calculer_checksum(chemin_evolutif)
+    )
+
+    assert dict(plan.manifeste_evolutif.entrees) == {
+        migration.nom: migration.checksum_sha256
+        for migration in plan.migrations_evolutives
+    }
+
+    assert plan.registre_evolutif == ()
+
+    assert all(
+        not entree.migration_key.startswith("023_")
+        for entree in plan.inscriptions
+    )
 
 
 @pytest.mark.parametrize(
@@ -5053,10 +5146,15 @@ def test_revalider_plan_baseline_historique_reel():
         / "migrations_sha256.txt"
     )
 
+    chemin_evolutif = (
+        racine / "docs/audit/migrations_evolutives_sha256.txt"
+    )
+
     initial = construire_plan_baseline(
         repertoire,
         chemin_manifeste,
         [],
+        chemin_manifeste_evolutif=chemin_evolutif,
     )
 
     actuel = revalider_plan_baseline(
@@ -5064,6 +5162,7 @@ def test_revalider_plan_baseline_historique_reel():
         chemin_manifeste,
         initial,
         [],
+        chemin_manifeste_evolutif=chemin_evolutif,
     )
 
     assert actuel == initial
@@ -5080,6 +5179,21 @@ def test_revalider_plan_baseline_historique_reel():
 
     assert all(
         entree.application_mode == "baseline"
+        for entree in actuel.inscriptions
+    )
+
+    assert len(actuel.migrations_evolutives) == 1
+    assert actuel.migrations_evolutives[0].numero == 23
+    assert actuel.manifeste_evolutif is not None
+    assert len(actuel.manifeste_evolutif.entrees) == 1
+    assert actuel.manifeste_evolutif.checksum_sha256 == (
+        calculer_checksum(chemin_evolutif)
+    )
+
+    assert actuel.registre_evolutif == ()
+
+    assert all(
+        not entree.migration_key.startswith("023_")
         for entree in actuel.inscriptions
     )
 
@@ -5339,6 +5453,13 @@ def test_classer_migrations_historique_reel():
     assert (
         inventaire.historiques + inventaire.evolutives
         == tuple(migrations)
+    )
+
+    assert len(migrations) == 23
+    assert len(inventaire.evolutives) == 1
+    assert inventaire.evolutives[0].numero == 23
+    assert inventaire.evolutives[0].nom == (
+        "023_secure_schema_migrations.sql"
     )
 
 
@@ -6895,3 +7016,17 @@ def test_manifeste_accepte_mode_synthetique(
         [migration],
         manifeste,
     ) is None
+
+
+def test_plan_reel_refuse_manifeste_evolutif_absent():
+    racine = Path(__file__).resolve().parents[1]
+
+    with pytest.raises(
+        ValueError,
+        match="Migrations évolutives non autorisées : manifeste absent",
+    ):
+        construire_plan_baseline(
+            racine / "database",
+            racine / "docs/audit/migrations_sha256.txt",
+            [],
+        )
