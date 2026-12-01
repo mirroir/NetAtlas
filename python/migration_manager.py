@@ -12,6 +12,9 @@ MIGRATION_PATTERN = re.compile(r"^([0-9]{3})_[a-zA-Z0-9_]+\.sql$")
 BASELINE_PREMIERE_MIGRATION = 1
 BASELINE_DERNIERE_MIGRATION = 22
 
+MIGRATION_PREMIERE_EVOLUTIVE = 23
+MIGRATION_DERNIERE_AUTORISEE = 999
+
 
 @dataclass(frozen=True)
 class Migration:
@@ -21,6 +24,14 @@ class Migration:
     nom: str
     chemin: Path
     checksum_sha256: str
+
+
+@dataclass(frozen=True)
+class InventaireMigrations:
+    """Classification immuable des migrations SQL."""
+
+    historiques: tuple[Migration, ...]
+    evolutives: tuple[Migration, ...]
 
 
 @dataclass(frozen=True)
@@ -51,6 +62,9 @@ class PlanBaseline:
     migrations: tuple[Migration, ...]
     statut: str
     inscriptions: tuple[EntreeBaseline, ...]
+    migrations_evolutives: tuple[Migration, ...] = ()
+    manifeste_evolutif: ManifesteMigrations | None = None
+    registre_evolutif: tuple[EntreeBaseline, ...] = ()
 
 
 def ouvrir_repertoire_securise(repertoire: Path) -> int:
@@ -354,6 +368,71 @@ def decouvrir_migrations(repertoire: Path) -> list[Migration]:
     return sorted(
         migrations,
         key=lambda migration: migration.numero,
+    )
+
+
+def classer_migrations(
+    migrations: list[Migration],
+) -> InventaireMigrations:
+    """Sépare les migrations historiques et évolutives."""
+
+    if type(migrations) is not list:
+        raise TypeError(
+            "L'inventaire des migrations doit être une liste"
+        )
+
+    historiques = []
+    evolutives = []
+    numeros_vus = set()
+
+    for migration in migrations:
+        if type(migration) is not Migration:
+            raise TypeError(
+                "Type de migration invalide dans l'inventaire"
+            )
+
+        numero = migration.numero
+
+        if type(numero) is not int:
+            raise TypeError(
+                "Type de numéro de migration invalide"
+            )
+
+        if not (
+            BASELINE_PREMIERE_MIGRATION
+            <= numero
+            <= MIGRATION_DERNIERE_AUTORISEE
+        ):
+            raise ValueError(
+                f"Numéro de migration hors limites : {numero}"
+            )
+
+        if numero in numeros_vus:
+            raise ValueError(
+                f"Numéro de migration dupliqué : {numero:03d}"
+            )
+
+        numeros_vus.add(numero)
+
+        if numero < MIGRATION_PREMIERE_EVOLUTIVE:
+            historiques.append(migration)
+
+        else:
+            evolutives.append(migration)
+
+    return InventaireMigrations(
+        historiques=tuple(
+            sorted(
+                historiques,
+                key=lambda migration: migration.numero,
+            )
+        ),
+        evolutives=tuple(
+            sorted(
+                evolutives,
+                key=lambda migration: migration.numero,
+            )
+        ),
     )
 
 
@@ -831,6 +910,40 @@ def valider_perimetre_baseline(
         )
 
 
+def valider_perimetre_evolutif(
+    migrations: list[Migration],
+    manifeste: dict[str, str] | None = None,
+) -> None:
+    """Vérifie le périmètre autorisé des migrations évolutives."""
+
+    inventaire = classer_migrations(migrations)
+
+    if inventaire.historiques:
+        raise ValueError(
+            "Migration historique interdite "
+            "dans le périmètre évolutif"
+        )
+
+    if manifeste is None:
+        if inventaire.evolutives:
+            raise ValueError(
+                "Migrations évolutives non autorisées : "
+                "manifeste absent"
+            )
+
+        return
+
+    if type(manifeste) is not dict:
+        raise TypeError(
+            "Type de manifeste évolutif invalide"
+        )
+
+    valider_manifeste_migrations(
+        list(inventaire.evolutives),
+        manifeste,
+    )
+
+
 def _valider_structure_registre_baseline(
     enregistrements: list[dict],
 ) -> list[dict]:
@@ -895,6 +1008,8 @@ def construire_plan_baseline(
     repertoire: Path,
     chemin_manifeste: Path,
     enregistrements: list[dict],
+    *,
+    chemin_manifeste_evolutif: Path | None = None,
 ) -> PlanBaseline:
     """Construit un plan historique sans effectuer d'écriture SQL."""
 
@@ -902,14 +1017,38 @@ def construire_plan_baseline(
     chemin_manifeste = Path(chemin_manifeste).absolute()
 
     migrations = decouvrir_migrations(repertoire)
+    inventaire = classer_migrations(migrations)
+
+    migrations_historiques = list(inventaire.historiques)
+    migrations_evolutives = list(inventaire.evolutives)
 
     manifeste = capturer_manifeste_migrations(
         chemin_manifeste,
     )
 
     valider_perimetre_baseline(
-        migrations,
+        migrations_historiques,
         dict(manifeste.entrees),
+    )
+
+    manifeste_evolutif = None
+
+    if chemin_manifeste_evolutif is not None:
+        chemin_manifeste_evolutif = Path(
+            chemin_manifeste_evolutif,
+        ).absolute()
+
+        manifeste_evolutif = capturer_manifeste_migrations(
+            chemin_manifeste_evolutif,
+        )
+
+    valider_perimetre_evolutif(
+        migrations_evolutives,
+        (
+            dict(manifeste_evolutif.entrees)
+            if manifeste_evolutif is not None
+            else None
+        ),
     )
 
     enregistrements = _valider_structure_registre_baseline(
@@ -934,7 +1073,29 @@ def construire_plan_baseline(
                 f"{cle} ({statut})"
             )
 
-    if not enregistrements:
+    cles_historiques = {
+        migration.nom.removesuffix(".sql")
+        for migration in migrations_historiques
+    }
+
+    registre_historique = []
+    registre_evolutif = []
+
+    for enregistrement in enregistrements:
+        cle = enregistrement["migration_key"]
+
+        if cle in cles_historiques:
+            registre_historique.append(enregistrement)
+
+        else:
+            registre_evolutif.append(enregistrement)
+
+    if not registre_historique:
+        if registre_evolutif:
+            raise ValueError(
+                "Registre évolutif présent sans baseline historique"
+            )
+
         statut_plan = "a_inscrire"
 
         inscriptions = tuple(
@@ -944,16 +1105,16 @@ def construire_plan_baseline(
                 checksum_sha256=migration.checksum_sha256,
                 application_mode="baseline",
             )
-            for migration in migrations
+            for migration in migrations_historiques
         )
 
     else:
-        if len(enregistrements) != len(migrations):
+        if len(registre_historique) != len(migrations_historiques):
             raise ValueError(
                 "Registre historique partiellement renseigné"
             )
 
-        for enregistrement in enregistrements:
+        for enregistrement in registre_historique:
             if enregistrement["application_mode"] != "baseline":
                 raise ValueError(
                     "Mode incompatible avec la baseline : "
@@ -962,6 +1123,26 @@ def construire_plan_baseline(
 
         statut_plan = "deja_conforme"
         inscriptions = ()
+
+    for enregistrement in registre_evolutif:
+        if enregistrement["application_mode"] != "executed":
+            raise ValueError(
+                "Mode incompatible avec le registre évolutif : "
+                f"{enregistrement['migration_key']}"
+            )
+
+    reference_registre_evolutif = tuple(
+        EntreeBaseline(
+            migration_key=enregistrement["migration_key"],
+            file_path=enregistrement["file_path"],
+            checksum_sha256=enregistrement["checksum_sha256"],
+            application_mode=enregistrement["application_mode"],
+        )
+        for enregistrement in sorted(
+            registre_evolutif,
+            key=lambda entree: entree["migration_key"],
+        )
+    )
 
     revalider_inventaire_migrations(
         repertoire,
@@ -973,12 +1154,21 @@ def construire_plan_baseline(
         manifeste,
     )
 
+    if manifeste_evolutif is not None:
+        revalider_manifeste_migrations(
+            chemin_manifeste_evolutif,
+            manifeste_evolutif,
+        )
+
     return PlanBaseline(
         repertoire=repertoire,
         manifeste=manifeste,
-        migrations=tuple(migrations),
+        migrations=tuple(migrations_historiques),
         statut=statut_plan,
         inscriptions=inscriptions,
+        migrations_evolutives=tuple(migrations_evolutives),
+        manifeste_evolutif=manifeste_evolutif,
+        registre_evolutif=reference_registre_evolutif,
     )
 
 
@@ -999,93 +1189,103 @@ def _valider_structure_plan_baseline(
             "Type de répertoire du plan invalide"
         )
 
-    if type(reference.manifeste) is not ManifesteMigrations:
-        raise TypeError(
-            "Référence de manifeste du plan invalide"
-        )
+    manifestes = [reference.manifeste]
 
-    manifeste = reference.manifeste
+    if reference.manifeste_evolutif is not None:
+        manifestes.append(reference.manifeste_evolutif)
 
-    if type(manifeste.chemin) is not type_chemin:
-        raise TypeError(
-            "Type de chemin du manifeste invalide"
-        )
-
-    if type(manifeste.checksum_sha256) is not str:
-        raise TypeError(
-            "Type d'empreinte du manifeste invalide"
-        )
-
-    if type(manifeste.entrees) is not tuple:
-        raise TypeError(
-            "Structure des entrées du manifeste invalide"
-        )
-
-    for indice, entree in enumerate(
-        manifeste.entrees,
-        start=1,
-    ):
-        if type(entree) is not tuple:
+    for manifeste in manifestes:
+        if type(manifeste) is not ManifesteMigrations:
             raise TypeError(
-                f"Type d'entrée du manifeste invalide : {indice}"
+                "Référence de manifeste du plan invalide"
             )
 
-        if len(entree) != 2:
-            raise ValueError(
-                f"Entrée du manifeste incomplète ou excessive : "
-                f"{indice}"
+        if type(manifeste.chemin) is not type_chemin:
+            raise TypeError(
+                "Type de chemin du manifeste invalide"
             )
 
-        for valeur in entree:
-            if type(valeur) is not str:
+        if type(manifeste.checksum_sha256) is not str:
+            raise TypeError(
+                "Type d'empreinte du manifeste invalide"
+            )
+
+        if type(manifeste.entrees) is not tuple:
+            raise TypeError(
+                "Structure des entrées du manifeste invalide"
+            )
+
+        for indice, entree in enumerate(
+            manifeste.entrees,
+            start=1,
+        ):
+            if type(entree) is not tuple:
                 raise TypeError(
-                    f"Type de valeur du manifeste invalide : "
+                    f"Type d'entrée du manifeste invalide : {indice}"
+                )
+
+            if len(entree) != 2:
+                raise ValueError(
+                    f"Entrée du manifeste incomplète ou excessive : "
                     f"{indice}"
                 )
 
-    if type(reference.migrations) is not tuple:
-        raise TypeError(
-            "Structure de l'inventaire du plan invalide"
-        )
+            for valeur in entree:
+                if type(valeur) is not str:
+                    raise TypeError(
+                        f"Type de valeur du manifeste invalide : "
+                        f"{indice}"
+                    )
 
-    for indice, migration in enumerate(
+    inventaires = (
         reference.migrations,
-        start=1,
-    ):
-        if type(migration) is not Migration:
+        reference.migrations_evolutives,
+    )
+
+    for migrations in inventaires:
+        if type(migrations) is not tuple:
             raise TypeError(
-                f"Type de migration du plan invalide : {indice}"
+                "Structure de l'inventaire du plan invalide"
             )
 
-        if type(migration.numero) is not int:
-            raise TypeError(
-                f"Type de numéro de migration invalide : {indice}"
-            )
+        for indice, migration in enumerate(
+            migrations,
+            start=1,
+        ):
+            if type(migration) is not Migration:
+                raise TypeError(
+                    f"Type de migration du plan invalide : {indice}"
+                )
 
-        if type(migration.nom) is not str:
-            raise TypeError(
-                f"Type de nom de migration invalide : {indice}"
-            )
+            if type(migration.numero) is not int:
+                raise TypeError(
+                    f"Type de numéro de migration invalide : {indice}"
+                )
 
-        if type(migration.chemin) is not type_chemin:
-            raise TypeError(
-                f"Type de chemin de migration invalide : {indice}"
-            )
+            if type(migration.nom) is not str:
+                raise TypeError(
+                    f"Type de nom de migration invalide : {indice}"
+                )
 
-        if type(migration.checksum_sha256) is not str:
-            raise TypeError(
-                f"Type d'empreinte de migration invalide : {indice}"
-            )
+            if type(migration.chemin) is not type_chemin:
+                raise TypeError(
+                    f"Type de chemin de migration invalide : {indice}"
+                )
+
+            if type(migration.checksum_sha256) is not str:
+                raise TypeError(
+                    f"Type d'empreinte de migration invalide : {indice}"
+                )
 
     if type(reference.statut) is not str:
         raise TypeError(
             "Type de statut du plan invalide"
         )
 
-    if type(reference.inscriptions) is not tuple:
-        raise TypeError(
-            "Structure des inscriptions du plan invalide"
-        )
+    ensembles_inscriptions = (
+        reference.inscriptions,
+        reference.registre_evolutif,
+    )
 
     champs_inscription = (
         "migration_key",
@@ -1094,21 +1294,27 @@ def _valider_structure_plan_baseline(
         "application_mode",
     )
 
-    for indice, inscription in enumerate(
-        reference.inscriptions,
-        start=1,
-    ):
-        if type(inscription) is not EntreeBaseline:
+    for inscriptions in ensembles_inscriptions:
+        if type(inscriptions) is not tuple:
             raise TypeError(
-                f"Type d'inscription du plan invalide : {indice}"
+                "Structure des inscriptions du plan invalide"
             )
 
-        for champ in champs_inscription:
-            if type(getattr(inscription, champ)) is not str:
+        for indice, inscription in enumerate(
+            inscriptions,
+            start=1,
+        ):
+            if type(inscription) is not EntreeBaseline:
                 raise TypeError(
-                    f"Type de champ d'inscription invalide : "
-                    f"{champ} (inscription {indice})"
+                    f"Type d'inscription du plan invalide : {indice}"
                 )
+
+            for champ in champs_inscription:
+                if type(getattr(inscription, champ)) is not str:
+                    raise TypeError(
+                        f"Type de champ d'inscription invalide : "
+                        f"{champ} (inscription {indice})"
+                    )
 
 
 def revalider_plan_baseline(
@@ -1116,6 +1322,8 @@ def revalider_plan_baseline(
     chemin_manifeste: Path,
     reference: PlanBaseline,
     enregistrements: list[dict],
+    *,
+    chemin_manifeste_evolutif: Path | None = None,
 ) -> PlanBaseline:
     """Revalide un plan historique à partir de données actualisées."""
 
@@ -1134,10 +1342,27 @@ def revalider_plan_baseline(
             "Chemin du manifeste du plan incohérent"
         )
 
+    chemin_evolutif_reference = (
+        reference.manifeste_evolutif.chemin
+        if reference.manifeste_evolutif is not None
+        else None
+    )
+
+    if chemin_manifeste_evolutif is not None:
+        chemin_manifeste_evolutif = Path(
+            chemin_manifeste_evolutif,
+        ).absolute()
+
+    if chemin_evolutif_reference != chemin_manifeste_evolutif:
+        raise ValueError(
+            "Chemin du manifeste évolutif du plan incohérent"
+        )
+
     plan_actuel = construire_plan_baseline(
         repertoire,
         chemin_manifeste,
         enregistrements,
+        chemin_manifeste_evolutif=chemin_manifeste_evolutif,
     )
 
     if plan_actuel.manifeste != reference.manifeste:
@@ -1145,14 +1370,29 @@ def revalider_plan_baseline(
             "Manifeste modifié depuis la construction du plan"
         )
 
+    if plan_actuel.manifeste_evolutif != reference.manifeste_evolutif:
+        raise ValueError(
+            "Manifeste évolutif modifié depuis la construction du plan"
+        )
+
     if plan_actuel.migrations != reference.migrations:
         raise ValueError(
             "Inventaire modifié depuis la construction du plan"
         )
 
+    if plan_actuel.migrations_evolutives != reference.migrations_evolutives:
+        raise ValueError(
+            "Inventaire évolutif modifié depuis la construction du plan"
+        )
+
     if plan_actuel.statut != reference.statut:
         raise ValueError(
             "État du registre modifié depuis la construction du plan"
+        )
+
+    if plan_actuel.registre_evolutif != reference.registre_evolutif:
+        raise ValueError(
+            "Registre évolutif modifié depuis la construction du plan"
         )
 
     if plan_actuel.inscriptions != reference.inscriptions:

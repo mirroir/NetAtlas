@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 from migration_manager import (
     EntreeBaseline,
+    InventaireMigrations,
     ManifesteMigrations,
     Migration,
     PlanBaseline,
@@ -16,6 +17,7 @@ from migration_manager import (
     _valider_structure_registre_baseline,
     calculer_checksum,
     capturer_manifeste_migrations,
+    classer_migrations,
     comparer_migrations,
     construire_plan_baseline,
     decouvrir_migrations,
@@ -28,6 +30,7 @@ from migration_manager import (
     revalider_plan_baseline,
     valider_manifeste_migrations,
     valider_perimetre_baseline,
+    valider_perimetre_evolutif,
 )
 
 
@@ -4923,7 +4926,7 @@ def test_revalider_plan_baseline_registre_incompatible(
         ),
         (
             "ajout",
-            "Manifeste non conforme",
+            "Migrations évolutives non autorisées",
         ),
         (
             "manifeste",
@@ -5079,3 +5082,1393 @@ def test_revalider_plan_baseline_historique_reel():
         entree.application_mode == "baseline"
         for entree in actuel.inscriptions
     )
+
+
+# ============================================================
+# CLASSIFICATION DES MIGRATIONS HISTORIQUES ET EVOLUTIVES
+# ============================================================
+
+
+@pytest.fixture
+def fabriquer_migration_classification(tmp_path):
+    """Construit une migration fictive pour la classification."""
+
+    def fabriquer(numero):
+        nom = f"{numero:03d}_exemple.sql"
+
+        return Migration(
+            numero=numero,
+            nom=nom,
+            chemin=tmp_path / nom,
+            checksum_sha256="a" * 64,
+        )
+
+    return fabriquer
+
+
+@pytest.mark.parametrize(
+    ("numeros", "historiques", "evolutives"),
+    [
+        ([], [], []),
+        ([1], [1], []),
+        ([22], [22], []),
+        ([23, 999], [], [23, 999]),
+        (
+            list(range(1, 24)),
+            list(range(1, 23)),
+            [23],
+        ),
+    ],
+)
+def test_classer_migrations_nominal(
+    fabriquer_migration_classification,
+    numeros,
+    historiques,
+    evolutives,
+):
+    migrations = [
+        fabriquer_migration_classification(numero)
+        for numero in numeros
+    ]
+
+    inventaire = classer_migrations(migrations)
+
+    assert type(inventaire) is InventaireMigrations
+    assert type(inventaire.historiques) is tuple
+    assert type(inventaire.evolutives) is tuple
+
+    assert [
+        migration.numero
+        for migration in inventaire.historiques
+    ] == historiques
+
+    assert [
+        migration.numero
+        for migration in inventaire.evolutives
+    ] == evolutives
+
+
+def test_classer_migrations_tri(
+    fabriquer_migration_classification,
+):
+    migrations = [
+        fabriquer_migration_classification(numero)
+        for numero in (999, 22, 23, 1, 12, 25)
+    ]
+
+    inventaire = classer_migrations(migrations)
+
+    assert [
+        migration.numero
+        for migration in inventaire.historiques
+    ] == [1, 12, 22]
+
+    assert [
+        migration.numero
+        for migration in inventaire.evolutives
+    ] == [23, 25, 999]
+
+
+def test_classer_migrations_conservation_donnees(
+    fabriquer_migration_classification,
+):
+    historique = fabriquer_migration_classification(1)
+    evolutive = fabriquer_migration_classification(23)
+
+    migrations = [evolutive, historique]
+    reference = migrations.copy()
+
+    inventaire = classer_migrations(migrations)
+
+    assert migrations == reference
+    assert inventaire.historiques == (historique,)
+    assert inventaire.evolutives == (evolutive,)
+
+    assert inventaire.historiques[0] is historique
+    assert inventaire.evolutives[0] is evolutive
+
+    migrations.clear()
+
+    assert inventaire.historiques == (historique,)
+    assert inventaire.evolutives == (evolutive,)
+
+
+@pytest.mark.parametrize(
+    "numero",
+    [-1, 0, 1000],
+)
+def test_classer_migrations_numero_hors_limites(
+    fabriquer_migration_classification,
+    numero,
+):
+    migration = fabriquer_migration_classification(numero)
+
+    with pytest.raises(
+        ValueError,
+        match="Numéro de migration hors limites",
+    ):
+        classer_migrations([migration])
+
+
+@pytest.mark.parametrize(
+    "inventaire",
+    [
+        None,
+        {},
+        (),
+        "inventaire",
+        42,
+    ],
+)
+def test_classer_migrations_type_inventaire_invalide(
+    inventaire,
+):
+    with pytest.raises(
+        TypeError,
+        match="L'inventaire des migrations doit être une liste",
+    ):
+        classer_migrations(inventaire)
+
+
+@pytest.mark.parametrize(
+    "migration",
+    [
+        None,
+        {},
+        "001_exemple.sql",
+        1,
+    ],
+)
+def test_classer_migrations_type_objet_invalide(
+    migration,
+):
+    with pytest.raises(
+        TypeError,
+        match="Type de migration invalide dans l'inventaire",
+    ):
+        classer_migrations([migration])
+
+
+@pytest.mark.parametrize(
+    "numero",
+    [
+        True,
+        False,
+        1.0,
+        "001",
+        None,
+        [],
+    ],
+)
+def test_classer_migrations_type_numero_invalide(
+    fabriquer_migration_classification,
+    numero,
+):
+    migration = fabriquer_migration_classification(1)
+
+    migration = replace(
+        migration,
+        numero=numero,
+    )
+
+    with pytest.raises(
+        TypeError,
+        match="Type de numéro de migration invalide",
+    ):
+        classer_migrations([migration])
+
+
+@pytest.mark.parametrize(
+    "numero",
+    [1, 22, 23],
+)
+def test_classer_migrations_numero_duplique(
+    fabriquer_migration_classification,
+    numero,
+):
+    premiere = fabriquer_migration_classification(numero)
+
+    seconde = replace(
+        premiere,
+        nom=f"{numero:03d}_autre.sql",
+        chemin=premiere.chemin.with_name(
+            f"{numero:03d}_autre.sql",
+        ),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=f"Numéro de migration dupliqué : {numero:03d}",
+    ):
+        classer_migrations([premiere, seconde])
+
+
+def test_classer_migrations_immutabilite(
+    fabriquer_migration_classification,
+):
+    migration = fabriquer_migration_classification(1)
+
+    inventaire = classer_migrations([migration])
+
+    with pytest.raises(FrozenInstanceError):
+        inventaire.historiques = ()
+
+    with pytest.raises(FrozenInstanceError):
+        inventaire.evolutives = (migration,)
+
+    with pytest.raises(FrozenInstanceError):
+        inventaire.historiques[0].numero = 23
+
+
+def test_classer_migrations_historique_reel():
+    racine = Path(__file__).resolve().parents[1]
+
+    migrations = decouvrir_migrations(
+        racine / "database",
+    )
+
+    inventaire = classer_migrations(migrations)
+
+    assert len(inventaire.historiques) == 22
+
+    assert [
+        migration.numero
+        for migration in inventaire.historiques
+    ] == list(range(1, 23))
+
+    assert (
+        inventaire.historiques + inventaire.evolutives
+        == tuple(migrations)
+    )
+
+
+# ============================================================
+# VALIDATION DU PERIMETRE EVOLUTIF
+# ============================================================
+
+
+def test_valider_perimetre_evolutif_vide():
+    assert valider_perimetre_evolutif([]) is None
+
+
+@pytest.mark.parametrize(
+    "numeros",
+    [
+        [23],
+        [23, 24, 25],
+        [23, 999],
+    ],
+)
+def test_valider_perimetre_evolutif_conforme(
+    fabriquer_migration_classification,
+    numeros,
+):
+    migrations = [
+        fabriquer_migration_classification(numero)
+        for numero in numeros
+    ]
+
+    manifeste = {
+        migration.nom: migration.checksum_sha256
+        for migration in migrations
+    }
+
+    assert valider_perimetre_evolutif(
+        migrations,
+        manifeste,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "numeros",
+    [
+        [1],
+        [22],
+        [22, 23],
+    ],
+)
+def test_valider_perimetre_evolutif_historique_interdit(
+    fabriquer_migration_classification,
+    numeros,
+):
+    migrations = [
+        fabriquer_migration_classification(numero)
+        for numero in numeros
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="Migration historique interdite",
+    ):
+        valider_perimetre_evolutif(migrations)
+
+
+def test_valider_perimetre_evolutif_manifeste_absent(
+    fabriquer_migration_classification,
+):
+    migration = fabriquer_migration_classification(23)
+
+    with pytest.raises(
+        ValueError,
+        match="Migrations évolutives non autorisées",
+    ):
+        valider_perimetre_evolutif([migration])
+
+
+@pytest.mark.parametrize(
+    "manifeste",
+    [
+        [],
+        (),
+        "manifeste",
+        42,
+        True,
+    ],
+)
+def test_valider_perimetre_evolutif_type_manifeste_invalide(
+    manifeste,
+):
+    with pytest.raises(
+        TypeError,
+        match="Type de manifeste évolutif invalide",
+    ):
+        valider_perimetre_evolutif([], manifeste)
+
+
+def test_valider_perimetre_evolutif_manifeste_vide(
+    fabriquer_migration_classification,
+):
+    migration = fabriquer_migration_classification(23)
+
+    with pytest.raises(
+        ValueError,
+        match="Manifeste de migrations vide",
+    ):
+        valider_perimetre_evolutif([migration], {})
+
+
+def test_valider_perimetre_evolutif_empreinte_divergente(
+    fabriquer_migration_classification,
+):
+    migration = fabriquer_migration_classification(23)
+
+    manifeste = {
+        migration.nom: "b" * 64,
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="integrite_invalide",
+    ):
+        valider_perimetre_evolutif(
+            [migration],
+            manifeste,
+        )
+
+
+def test_valider_perimetre_evolutif_migration_supplementaire(
+    fabriquer_migration_classification,
+):
+    premiere = fabriquer_migration_classification(23)
+    seconde = fabriquer_migration_classification(24)
+
+    manifeste = {
+        premiere.nom: premiere.checksum_sha256,
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="024_exemple.*non_enregistree",
+    ):
+        valider_perimetre_evolutif(
+            [premiere, seconde],
+            manifeste,
+        )
+
+
+def test_valider_perimetre_evolutif_migration_manquante(
+    fabriquer_migration_classification,
+):
+    premiere = fabriquer_migration_classification(23)
+    seconde = fabriquer_migration_classification(24)
+
+    manifeste = {
+        premiere.nom: premiere.checksum_sha256,
+        seconde.nom: seconde.checksum_sha256,
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="024_exemple.*inconnue",
+    ):
+        valider_perimetre_evolutif(
+            [premiere],
+            manifeste,
+        )
+
+
+def test_valider_perimetre_evolutif_inventaire_vide(
+    fabriquer_migration_classification,
+):
+    migration = fabriquer_migration_classification(23)
+
+    manifeste = {
+        migration.nom: migration.checksum_sha256,
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="Inventaire de migrations vide",
+    ):
+        valider_perimetre_evolutif([], manifeste)
+
+
+@pytest.mark.parametrize(
+    "numero",
+    [0, 1000],
+)
+def test_valider_perimetre_evolutif_numero_interdit(
+    fabriquer_migration_classification,
+    numero,
+):
+    migration = fabriquer_migration_classification(numero)
+
+    with pytest.raises(
+        ValueError,
+        match="Numéro de migration hors limites",
+    ):
+        valider_perimetre_evolutif([migration])
+
+
+def test_valider_perimetre_evolutif_numero_duplique(
+    fabriquer_migration_classification,
+):
+    migration = fabriquer_migration_classification(23)
+
+    with pytest.raises(
+        ValueError,
+        match="Numéro de migration dupliqué",
+    ):
+        valider_perimetre_evolutif(
+            [migration, migration],
+        )
+
+
+# ============================================================
+# VALIDATION STRUCTURELLE DU PLAN EVOLUTIF
+# ============================================================
+
+
+def test_structure_plan_baseline_evolutif_conforme(
+    plan_baseline_revalidation,
+    fabriquer_migration_classification,
+):
+    migration = fabriquer_migration_classification(23)
+
+    manifeste = ManifesteMigrations(
+        chemin=migration.chemin.parent / "evolutif.txt",
+        checksum_sha256="b" * 64,
+        entrees=(
+            (migration.nom, migration.checksum_sha256),
+        ),
+    )
+
+    plan = replace(
+        plan_baseline_revalidation,
+        migrations_evolutives=(migration,),
+        manifeste_evolutif=manifeste,
+    )
+
+    assert _valider_structure_plan_baseline(plan) is None
+
+
+@pytest.mark.parametrize(
+    "manifeste",
+    [
+        {},
+        [],
+        (),
+        "manifeste",
+        True,
+        42,
+    ],
+)
+def test_structure_plan_baseline_manifeste_evolutif_invalide(
+    plan_baseline_revalidation,
+    manifeste,
+):
+    plan = replace(
+        plan_baseline_revalidation,
+        manifeste_evolutif=manifeste,
+    )
+
+    with pytest.raises(
+        TypeError,
+        match="Référence de manifeste du plan invalide",
+    ):
+        _valider_structure_plan_baseline(plan)
+
+
+@pytest.mark.parametrize(
+    "migrations",
+    [
+        None,
+        [],
+        {},
+        "migrations",
+        True,
+        42,
+    ],
+)
+def test_structure_plan_baseline_inventaire_evolutif_invalide(
+    plan_baseline_revalidation,
+    migrations,
+):
+    plan = replace(
+        plan_baseline_revalidation,
+        migrations_evolutives=migrations,
+    )
+
+    with pytest.raises(
+        TypeError,
+        match="Structure de l'inventaire du plan invalide",
+    ):
+        _valider_structure_plan_baseline(plan)
+
+
+@pytest.mark.parametrize(
+    "migration",
+    [
+        None,
+        {},
+        "migration",
+        True,
+    ],
+)
+def test_structure_plan_baseline_objet_evolutif_invalide(
+    plan_baseline_revalidation,
+    migration,
+):
+    plan = replace(
+        plan_baseline_revalidation,
+        migrations_evolutives=(migration,),
+    )
+
+    with pytest.raises(
+        TypeError,
+        match="Type de migration du plan invalide",
+    ):
+        _valider_structure_plan_baseline(plan)
+
+
+@pytest.mark.parametrize(
+    ("champ", "valeur", "message"),
+    [
+        ("numero", True, "Type de numéro"),
+        ("numero", 23.0, "Type de numéro"),
+        ("nom", None, "Type de nom"),
+        ("chemin", "database", "Type de chemin"),
+        ("checksum_sha256", 42, "Type d'empreinte"),
+    ],
+)
+def test_structure_plan_baseline_champ_evolutif_invalide(
+    plan_baseline_revalidation,
+    fabriquer_migration_classification,
+    champ,
+    valeur,
+    message,
+):
+    migration = fabriquer_migration_classification(23)
+
+    migration = replace(
+        migration,
+        **{champ: valeur},
+    )
+
+    plan = replace(
+        plan_baseline_revalidation,
+        migrations_evolutives=(migration,),
+    )
+
+    with pytest.raises(TypeError, match=message):
+        _valider_structure_plan_baseline(plan)
+
+
+# ============================================================
+# VALIDATION STRUCTURELLE DU REGISTRE EVOLUTIF
+# ============================================================
+
+
+@pytest.fixture
+def entree_registre_evolutif():
+    return EntreeBaseline(
+        migration_key="023_exemple",
+        file_path="database/023_exemple.sql",
+        checksum_sha256="a" * 64,
+        application_mode="executed",
+    )
+
+
+def test_structure_plan_baseline_registre_evolutif_conforme(
+    plan_baseline_revalidation,
+    entree_registre_evolutif,
+):
+    plan = replace(
+        plan_baseline_revalidation,
+        registre_evolutif=(entree_registre_evolutif,),
+    )
+
+    assert _valider_structure_plan_baseline(plan) is None
+
+
+@pytest.mark.parametrize(
+    "registre",
+    [
+        None,
+        [],
+        {},
+        "registre",
+        True,
+        42,
+    ],
+)
+def test_structure_plan_baseline_registre_evolutif_invalide(
+    plan_baseline_revalidation,
+    registre,
+):
+    plan = replace(
+        plan_baseline_revalidation,
+        registre_evolutif=registre,
+    )
+
+    with pytest.raises(
+        TypeError,
+        match="Structure des inscriptions du plan invalide",
+    ):
+        _valider_structure_plan_baseline(plan)
+
+
+@pytest.mark.parametrize(
+    "entree",
+    [
+        None,
+        {},
+        "inscription",
+        True,
+        42,
+    ],
+)
+def test_structure_plan_baseline_entree_registre_evolutif_invalide(
+    plan_baseline_revalidation,
+    entree,
+):
+    plan = replace(
+        plan_baseline_revalidation,
+        registre_evolutif=(entree,),
+    )
+
+    with pytest.raises(
+        TypeError,
+        match="Type d'inscription du plan invalide",
+    ):
+        _valider_structure_plan_baseline(plan)
+
+
+@pytest.mark.parametrize(
+    ("champ", "valeur"),
+    [
+        ("migration_key", None),
+        ("file_path", 42),
+        ("checksum_sha256", True),
+        ("application_mode", []),
+    ],
+)
+def test_structure_plan_baseline_champ_registre_evolutif_invalide(
+    plan_baseline_revalidation,
+    entree_registre_evolutif,
+    champ,
+    valeur,
+):
+    entree = replace(
+        entree_registre_evolutif,
+        **{champ: valeur},
+    )
+
+    plan = replace(
+        plan_baseline_revalidation,
+        registre_evolutif=(entree,),
+    )
+
+    with pytest.raises(
+        TypeError,
+        match=f"Type de champ d'inscription invalide : {champ}",
+    ):
+        _valider_structure_plan_baseline(plan)
+
+
+def test_plan_baseline_registre_evolutif_immuable(
+    plan_baseline_revalidation,
+    entree_registre_evolutif,
+):
+    plan = replace(
+        plan_baseline_revalidation,
+        registre_evolutif=(entree_registre_evolutif,),
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        plan.registre_evolutif = ()
+
+    with pytest.raises(FrozenInstanceError):
+        plan.registre_evolutif[0].application_mode = "baseline"
+
+# ============================================================
+# INTEGRATION DES MIGRATIONS EVOLUTIVES
+# ============================================================
+
+
+@pytest.fixture
+def environnement_baseline_evolutif(environnement_baseline):
+    repertoire, chemin_manifeste, historiques = (
+        environnement_baseline
+    )
+
+    chemin_manifeste_evolutif = (
+        chemin_manifeste.parent
+        / "migrations_evolutives_sha256.txt"
+    )
+
+    lignes = []
+    evolutives = []
+
+    for numero in (23, 24):
+        nom = f"{numero:03d}_exemple.sql"
+        chemin = repertoire / nom
+
+        contenu = f"SELECT {numero};\n".encode("ascii")
+        chemin.write_bytes(contenu)
+
+        checksum = hashlib.sha256(contenu).hexdigest()
+
+        lignes.append(
+            f"{checksum}  database/{nom}\n"
+        )
+
+        evolutives.append(
+            {
+                "migration_key": nom.removesuffix(".sql"),
+                "file_path": f"database/{nom}",
+                "checksum_sha256": checksum,
+                "application_mode": "executed",
+            }
+        )
+
+    chemin_manifeste_evolutif.write_bytes(
+        "".join(lignes).encode("ascii"),
+    )
+
+    return (
+        repertoire,
+        chemin_manifeste,
+        chemin_manifeste_evolutif,
+        historiques,
+        evolutives,
+    )
+
+
+@pytest.mark.parametrize(
+    ("nombre_historique", "nombre_evolutif", "statut"),
+    [
+        (0, 0, "a_inscrire"),
+        (22, 0, "deja_conforme"),
+        (22, 1, "deja_conforme"),
+        (22, 2, "deja_conforme"),
+    ],
+)
+def test_construire_plan_baseline_coexistence(
+    environnement_baseline_evolutif,
+    nombre_historique,
+    nombre_evolutif,
+    statut,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        evolutives,
+    ) = environnement_baseline_evolutif
+
+    registre = (
+        historiques[:nombre_historique]
+        + evolutives[:nombre_evolutif]
+    )
+
+    plan = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        registre,
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    assert plan.statut == statut
+    assert len(plan.migrations) == 22
+    assert len(plan.migrations_evolutives) == 2
+
+    assert [
+        migration.numero
+        for migration in plan.migrations_evolutives
+    ] == [23, 24]
+
+    assert plan.manifeste_evolutif.chemin == (
+        chemin_evolutif.absolute()
+    )
+
+    assert plan.manifeste_evolutif == (
+        capturer_manifeste_migrations(chemin_evolutif)
+    )
+
+    assert plan.registre_evolutif == tuple(
+        EntreeBaseline(**entree)
+        for entree in evolutives[:nombre_evolutif]
+    )
+
+    if nombre_historique == 0:
+        assert plan.inscriptions == tuple(
+            EntreeBaseline(**entree)
+            for entree in historiques
+        )
+
+    else:
+        assert plan.inscriptions == ()
+
+
+@pytest.mark.parametrize(
+    ("nombre", "message"),
+    [
+        (
+            0,
+            "Registre évolutif présent sans baseline historique",
+        ),
+        (
+            1,
+            "Registre historique partiellement renseigné",
+        ),
+        (
+            21,
+            "Registre historique partiellement renseigné",
+        ),
+    ],
+)
+def test_construire_plan_baseline_evolutif_historique_incomplet(
+    environnement_baseline_evolutif,
+    nombre,
+    message,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        evolutives,
+    ) = environnement_baseline_evolutif
+
+    registre = historiques[:nombre] + evolutives
+
+    with pytest.raises(ValueError, match=message):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            registre,
+            chemin_manifeste_evolutif=chemin_evolutif,
+        )
+
+
+def test_construire_plan_baseline_mode_evolutif_incompatible(
+    environnement_baseline_evolutif,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        evolutives,
+    ) = environnement_baseline_evolutif
+
+    evolutives[0]["application_mode"] = "baseline"
+
+    with pytest.raises(
+        ValueError,
+        match="Mode incompatible avec le registre évolutif",
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            historiques + evolutives,
+            chemin_manifeste_evolutif=chemin_evolutif,
+        )
+
+
+def test_construire_plan_baseline_registre_evolutif_trie(
+    environnement_baseline_evolutif,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        evolutives,
+    ) = environnement_baseline_evolutif
+
+    registre = list(
+        reversed(historiques + evolutives),
+    )
+
+    plan = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        registre,
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    assert plan.registre_evolutif == tuple(
+        EntreeBaseline(**entree)
+        for entree in evolutives
+    )
+
+
+@pytest.mark.parametrize("nombre", [0, 1, 2])
+def test_revalider_plan_baseline_coexistence(
+    environnement_baseline_evolutif,
+    nombre,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        evolutives,
+    ) = environnement_baseline_evolutif
+
+    registre = historiques + evolutives[:nombre]
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        registre,
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    actuel = revalider_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        initial,
+        list(reversed(registre)),
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    assert actuel == initial
+    assert actuel is not initial
+
+    assert actuel.manifeste_evolutif is not (
+        initial.manifeste_evolutif
+    )
+
+
+@pytest.mark.parametrize(
+    "cible",
+    [
+        "absent",
+        "different",
+    ],
+)
+def test_revalider_plan_baseline_chemin_evolutif_incoherent(
+    environnement_baseline_evolutif,
+    cible,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        _,
+    ) = environnement_baseline_evolutif
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        historiques,
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    chemin_actuel = (
+        None
+        if cible == "absent"
+        else chemin_evolutif.with_name("autre.txt")
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Chemin du manifeste évolutif du plan incohérent",
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            initial,
+            historiques,
+            chemin_manifeste_evolutif=chemin_actuel,
+        )
+
+
+def test_revalider_plan_baseline_manifeste_evolutif_modifie(
+    environnement_baseline_evolutif,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        _,
+    ) = environnement_baseline_evolutif
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        historiques,
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    lignes = chemin_evolutif.read_bytes().splitlines(
+        keepends=True,
+    )
+
+    chemin_evolutif.write_bytes(
+        b"".join(reversed(lignes)),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "Manifeste évolutif modifié "
+            "depuis la construction du plan"
+        ),
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            initial,
+            historiques,
+            chemin_manifeste_evolutif=chemin_evolutif,
+        )
+
+
+def test_revalider_plan_baseline_inventaire_evolutif_altere(
+    environnement_baseline_evolutif,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        _,
+    ) = environnement_baseline_evolutif
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        historiques,
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    reference = replace(
+        initial,
+        migrations_evolutives=(
+            initial.migrations_evolutives[0],
+        ),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "Inventaire évolutif modifié "
+            "depuis la construction du plan"
+        ),
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            reference,
+            historiques,
+            chemin_manifeste_evolutif=chemin_evolutif,
+        )
+
+
+@pytest.mark.parametrize(
+    ("nombre_initial", "nombre_actuel"),
+    [
+        (0, 1),
+        (1, 0),
+        (1, 2),
+        (2, 1),
+    ],
+)
+def test_revalider_plan_baseline_registre_evolutif_modifie(
+    environnement_baseline_evolutif,
+    nombre_initial,
+    nombre_actuel,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        evolutives,
+    ) = environnement_baseline_evolutif
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        historiques + evolutives[:nombre_initial],
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "Registre évolutif modifié "
+            "depuis la construction du plan"
+        ),
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            initial,
+            historiques + evolutives[:nombre_actuel],
+            chemin_manifeste_evolutif=chemin_evolutif,
+        )
+
+
+# ============================================================
+# INTEGRITE ET CONCURRENCE DES MIGRATIONS EVOLUTIVES
+# ============================================================
+
+
+@pytest.mark.parametrize(
+    ("cible", "message"),
+    [
+        (
+            "sql",
+            "Migration modifiée depuis l'inventaire",
+        ),
+        (
+            "manifeste",
+            "Manifeste modifié depuis sa capture",
+        ),
+        (
+            "ajout",
+            "Migrations ajoutées depuis l'inventaire",
+        ),
+        (
+            "suppression",
+            "Migrations disparues depuis l'inventaire",
+        ),
+    ],
+)
+def test_construire_plan_baseline_concurrence_evolutive(
+    environnement_baseline_evolutif,
+    monkeypatch,
+    cible,
+    message,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        _,
+    ) = environnement_baseline_evolutif
+
+    def valider_puis_modifier(migrations, manifeste):
+        valider_perimetre_evolutif(
+            migrations,
+            manifeste,
+        )
+
+        if cible == "sql":
+            chemin = repertoire / "023_exemple.sql"
+            chemin.write_bytes(b"SELECT 999;\n")
+
+        elif cible == "manifeste":
+            lignes = chemin_evolutif.read_bytes().splitlines(
+                keepends=True,
+            )
+
+            chemin_evolutif.write_bytes(
+                b"".join(reversed(lignes)),
+            )
+
+        elif cible == "ajout":
+            chemin = repertoire / "025_exemple.sql"
+            chemin.write_bytes(b"SELECT 25;\n")
+
+        else:
+            chemin = repertoire / "024_exemple.sql"
+            chemin.unlink()
+
+    monkeypatch.setattr(
+        "migration_manager.valider_perimetre_evolutif",
+        valider_puis_modifier,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            historiques,
+            chemin_manifeste_evolutif=chemin_evolutif,
+        )
+
+
+@pytest.mark.parametrize(
+    "cible",
+    [
+        "sql",
+        "suppression",
+        "ajout",
+    ],
+)
+def test_revalider_plan_baseline_integrite_evolutive(
+    environnement_baseline_evolutif,
+    cible,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        _,
+    ) = environnement_baseline_evolutif
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        historiques,
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    chemin_sql = repertoire / "023_exemple.sql"
+
+    if cible == "sql":
+        chemin_sql.write_bytes(b"SELECT 999;\n")
+
+    elif cible == "suppression":
+        chemin_sql.unlink()
+
+    else:
+        chemin = repertoire / "025_exemple.sql"
+        chemin.write_bytes(b"SELECT 25;\n")
+
+    with pytest.raises(
+        ValueError,
+        match="Manifeste non conforme",
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            initial,
+            historiques,
+            chemin_manifeste_evolutif=chemin_evolutif,
+        )
+
+
+def test_revalider_plan_baseline_alteration_coordonnee_evolutive(
+    environnement_baseline_evolutif,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        _,
+    ) = environnement_baseline_evolutif
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        historiques,
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    chemin_sql = repertoire / "023_exemple.sql"
+
+    ancien_checksum = calculer_checksum(chemin_sql)
+
+    chemin_sql.write_bytes(b"SELECT 999;\n")
+
+    nouveau_checksum = calculer_checksum(chemin_sql)
+
+    contenu = chemin_evolutif.read_bytes()
+
+    chemin_evolutif.write_bytes(
+        contenu.replace(
+            ancien_checksum.encode("ascii"),
+            nouveau_checksum.encode("ascii"),
+        ),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "Manifeste évolutif modifié "
+            "depuis la construction du plan"
+        ),
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            initial,
+            historiques,
+            chemin_manifeste_evolutif=chemin_evolutif,
+        )
+
+
+def test_revalider_plan_baseline_alteration_des_deux_manifestes(
+    environnement_baseline_evolutif,
+):
+    (
+        repertoire,
+        chemin_manifeste,
+        chemin_evolutif,
+        historiques,
+        _,
+    ) = environnement_baseline_evolutif
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        historiques,
+        chemin_manifeste_evolutif=chemin_evolutif,
+    )
+
+    for chemin in (
+        chemin_manifeste,
+        chemin_evolutif,
+    ):
+        lignes = chemin.read_bytes().splitlines(
+            keepends=True,
+        )
+
+        chemin.write_bytes(
+            b"".join(reversed(lignes)),
+        )
+
+    with pytest.raises(
+        ValueError,
+        match="Manifeste modifié depuis la construction du plan",
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            initial,
+            historiques,
+            chemin_manifeste_evolutif=chemin_evolutif,
+        )
