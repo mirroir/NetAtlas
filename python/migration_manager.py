@@ -281,6 +281,24 @@ def calculer_checksum(chemin: Path) -> str:
     return hashlib.sha256(contenu).hexdigest()
 
 
+def _valider_numero_migration(numero: int) -> None:
+    """Contrôle le type et les limites d'un numéro de migration."""
+
+    if type(numero) is not int:
+        raise TypeError(
+            "Type de numéro de migration invalide"
+        )
+
+    if not (
+        BASELINE_PREMIERE_MIGRATION
+        <= numero
+        <= MIGRATION_DERNIERE_AUTORISEE
+    ):
+        raise ValueError(
+            f"Numéro de migration hors limites : {numero}"
+        )
+
+
 def decouvrir_migrations(repertoire: Path) -> list[Migration]:
     """Découvre les migrations SQL officielles sans les exécuter."""
 
@@ -330,6 +348,8 @@ def decouvrir_migrations(repertoire: Path) -> list[Migration]:
                 continue
 
             numero = int(correspondance.group(1))
+
+            _valider_numero_migration(numero)
 
             if numero in numeros_vus:
                 raise ValueError(
@@ -393,19 +413,7 @@ def classer_migrations(
 
         numero = migration.numero
 
-        if type(numero) is not int:
-            raise TypeError(
-                "Type de numéro de migration invalide"
-            )
-
-        if not (
-            BASELINE_PREMIERE_MIGRATION
-            <= numero
-            <= MIGRATION_DERNIERE_AUTORISEE
-        ):
-            raise ValueError(
-                f"Numéro de migration hors limites : {numero}"
-            )
+        _valider_numero_migration(numero)
 
         if numero in numeros_vus:
             raise ValueError(
@@ -470,6 +478,8 @@ def _analyser_manifeste_migrations(
 
         checksum, nom = correspondance.groups()
         numero = int(nom[:3])
+
+        _valider_numero_migration(numero)
 
         if nom.endswith("_test_grants.sql"):
             raise ValueError(
@@ -608,6 +618,17 @@ def lire_migrations_enregistrees(connexion):
     ]
 
 
+def _determiner_mode_migration(numero: int) -> str:
+    """Détermine le mode autorisé selon le numéro de migration."""
+
+    _valider_numero_migration(numero)
+
+    if numero <= BASELINE_DERNIERE_MIGRATION:
+        return "baseline"
+
+    return "executed"
+
+
 def comparer_migrations(migrations, enregistrements):
     """Compare les migrations SQL avec leur historique enregistré."""
 
@@ -626,7 +647,14 @@ def comparer_migrations(migrations, enregistrements):
                 f"Nom de migration invalide : {migration.nom}"
             )
 
+        if migration.nom.endswith("_test_grants.sql"):
+            raise ValueError(
+                f"Migration auxiliaire interdite : {migration.nom}"
+            )
+
         numero_attendu = int(correspondance.group(1))
+
+        _valider_numero_migration(numero_attendu)
 
         if (
             type(migration.numero) is not int
@@ -661,6 +689,7 @@ def comparer_migrations(migrations, enregistrements):
         fichiers[cle] = migration
 
     historiques = {}
+    numeros_registre_vus = set()
 
     for ligne in enregistrements:
         cle = ligne.get("migration_key")
@@ -673,6 +702,15 @@ def comparer_migrations(migrations, enregistrements):
             raise ValueError(
                 f"Identifiant de migration invalide : {cle}"
             )
+
+        if cle.endswith("_test_grants"):
+            raise ValueError(
+                f"Migration auxiliaire interdite : {cle}"
+            )
+
+        numero = int(cle[:3])
+
+        _valider_numero_migration(numero)
 
         chemin_attendu = f"database/{cle}.sql"
 
@@ -689,6 +727,18 @@ def comparer_migrations(migrations, enregistrements):
                 f"Mode de migration invalide : {cle}"
             )
 
+        mode_attendu = _determiner_mode_migration(numero)
+
+        if mode != mode_attendu:
+            if mode_attendu == "baseline":
+                raise ValueError(
+                    f"Mode incompatible avec la baseline : {cle}"
+                )
+
+            raise ValueError(
+                f"Mode incompatible avec le registre évolutif : {cle}"
+            )
+
         checksum = ligne.get("checksum_sha256")
 
         if not isinstance(checksum, str) or not re.fullmatch(
@@ -703,6 +753,12 @@ def comparer_migrations(migrations, enregistrements):
                 f"Migration enregistrée en double : {cle}"
             )
 
+        if numero in numeros_registre_vus:
+            raise ValueError(
+                f"Numéro de migration enregistré en double : {numero:03d}"
+            )
+
+        numeros_registre_vus.add(numero)
         historiques[cle] = ligne
 
     resultats = []
@@ -842,7 +898,9 @@ def valider_manifeste_migrations(
                 "migration_key": cle,
                 "file_path": f"database/{nom}",
                 "checksum_sha256": checksum,
-                "application_mode": "baseline",
+                "application_mode": _determiner_mode_migration(
+                    int(cle[:3]),
+                ),
             }
         )
 
@@ -1114,22 +1172,8 @@ def construire_plan_baseline(
                 "Registre historique partiellement renseigné"
             )
 
-        for enregistrement in registre_historique:
-            if enregistrement["application_mode"] != "baseline":
-                raise ValueError(
-                    "Mode incompatible avec la baseline : "
-                    f"{enregistrement['migration_key']}"
-                )
-
         statut_plan = "deja_conforme"
         inscriptions = ()
-
-    for enregistrement in registre_evolutif:
-        if enregistrement["application_mode"] != "executed":
-            raise ValueError(
-                "Mode incompatible avec le registre évolutif : "
-                f"{enregistrement['migration_key']}"
-            )
 
     reference_registre_evolutif = tuple(
         EntreeBaseline(

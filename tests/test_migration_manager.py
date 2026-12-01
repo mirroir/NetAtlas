@@ -161,7 +161,7 @@ def test_comparer_migrations_conforme(tmp_path):
             "migration_key": "001_exemple",
             "file_path": "database/001_exemple.sql",
             "checksum_sha256": migration.checksum_sha256,
-            "application_mode": "executed",
+            "application_mode": "baseline",
         }
     ]
 
@@ -212,7 +212,7 @@ def test_comparer_migrations_refuse_doublons():
         "migration_key": "001_exemple",
         "file_path": "database/001_exemple.sql",
         "checksum_sha256": "a" * 64,
-        "application_mode": "executed",
+        "application_mode": "baseline",
     }
 
     with pytest.raises(
@@ -235,7 +235,7 @@ def test_comparer_migrations_integrite_invalide(tmp_path):
             "migration_key": "001_exemple",
             "file_path": "database/001_exemple.sql",
             "checksum_sha256": "b" * 64,
-            "application_mode": "executed",
+            "application_mode": "baseline",
         }
     ]
 
@@ -259,7 +259,7 @@ def test_comparer_migrations_refuse_identifiant_invalide(cle):
         "migration_key": cle,
         "file_path": "database/001_exemple.sql",
         "checksum_sha256": "a" * 64,
-        "application_mode": "executed",
+        "application_mode": "baseline",
     }
 
     with pytest.raises(
@@ -285,7 +285,7 @@ def test_comparer_migrations_refuse_chemin_invalide(chemin):
         "migration_key": "001_exemple",
         "file_path": chemin,
         "checksum_sha256": "a" * 64,
-        "application_mode": "executed",
+        "application_mode": "baseline",
     }
 
     with pytest.raises(
@@ -330,7 +330,7 @@ def test_comparer_migrations_refuse_checksum_invalide(checksum):
         "migration_key": "001_exemple",
         "file_path": "database/001_exemple.sql",
         "checksum_sha256": checksum,
-        "application_mode": "executed",
+        "application_mode": "baseline",
     }
 
     with pytest.raises(
@@ -500,7 +500,7 @@ def test_comparer_migrations_refuse_champ_absent(champ, message):
         "migration_key": "001_exemple",
         "file_path": "database/001_exemple.sql",
         "checksum_sha256": "a" * 64,
-        "application_mode": "executed",
+        "application_mode": "baseline",
     }
 
     del enregistrement[champ]
@@ -1027,7 +1027,7 @@ def test_valider_perimetre_baseline_plusieurs_manquantes(
 
 @pytest.mark.parametrize(
     "numero_supplementaire",
-    [0, 23, 999],
+    [24, 23, 999],
 )
 def test_valider_perimetre_baseline_hors_perimetre(
     tmp_path,
@@ -1061,12 +1061,12 @@ def test_valider_perimetre_baseline_plusieurs_supplementaires(
 ):
     migrations, manifeste = construire_perimetre_baseline(
         tmp_path,
-        [0, *range(1, 23), 23],
+        [24, *range(1, 23), 23],
     )
 
     with pytest.raises(
         ValueError,
-        match="Migrations hors périmètre historique : 000, 023",
+        match="Migrations hors périmètre historique : 023, 024",
     ):
         valider_perimetre_baseline(
             migrations,
@@ -3864,7 +3864,7 @@ def test_construire_plan_baseline_migration_inconnue(
             "migration_key": "023_inconnue",
             "file_path": "database/023_inconnue.sql",
             "checksum_sha256": "a" * 64,
-            "application_mode": "baseline",
+            "application_mode": "executed",
         }
     ]
 
@@ -6472,3 +6472,426 @@ def test_revalider_plan_baseline_alteration_des_deux_manifestes(
             historiques,
             chemin_manifeste_evolutif=chemin_evolutif,
         )
+
+
+# ============================================================
+# HARMONISATION DES NUMEROS DE MIGRATION
+# ============================================================
+
+
+def test_decouvrir_migrations_numero_zero_interdit(tmp_path):
+    chemin = tmp_path / "000_exemple.sql"
+
+    chemin.write_bytes(b"SELECT 1;\n")
+
+    with pytest.raises(
+        ValueError,
+        match="Numéro de migration hors limites : 0",
+    ):
+        decouvrir_migrations(tmp_path)
+
+
+@pytest.mark.parametrize("numero", [1, 22, 23, 999])
+def test_decouvrir_migrations_numero_autorise(
+    tmp_path,
+    numero,
+):
+    nom = f"{numero:03d}_exemple.sql"
+    chemin = tmp_path / nom
+
+    chemin.write_bytes(b"SELECT 1;\n")
+
+    migrations = decouvrir_migrations(tmp_path)
+
+    assert len(migrations) == 1
+    assert migrations[0].numero == numero
+    assert migrations[0].nom == nom
+
+
+def test_lire_manifeste_migrations_numero_zero_interdit(
+    tmp_path,
+):
+    chemin = tmp_path / "migrations_sha256.txt"
+    checksum = "a" * 64
+
+    chemin.write_bytes(
+        f"{checksum}  database/000_exemple.sql\n".encode(
+            "ascii",
+        ),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Numéro de migration hors limites : 0",
+    ):
+        lire_manifeste_migrations(chemin)
+
+
+@pytest.mark.parametrize("numero", [1, 22, 23, 999])
+def test_lire_manifeste_migrations_numero_autorise(
+    tmp_path,
+    numero,
+):
+    chemin = tmp_path / "migrations_sha256.txt"
+    nom = f"{numero:03d}_exemple.sql"
+    checksum = "a" * 64
+
+    chemin.write_bytes(
+        f"{checksum}  database/{nom}\n".encode("ascii"),
+    )
+
+    assert lire_manifeste_migrations(chemin) == {
+        nom: checksum,
+    }
+
+
+# ============================================================
+# HARMONISATION NUMERIQUE DU COMPARATEUR
+# ============================================================
+
+
+def test_comparateur_refuse_numero_zero_inventaire(tmp_path):
+    migration = Migration(
+        numero=0,
+        nom="000_exemple.sql",
+        chemin=tmp_path / "000_exemple.sql",
+        checksum_sha256="a" * 64,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Numéro de migration hors limites : 0",
+    ):
+        comparer_migrations([migration], [])
+
+
+def test_comparateur_refuse_numero_zero_registre():
+    enregistrement = {
+        "migration_key": "000_exemple",
+        "file_path": "database/000_exemple.sql",
+        "checksum_sha256": "a" * 64,
+        "application_mode": "baseline",
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="Numéro de migration hors limites : 0",
+    ):
+        comparer_migrations([], [enregistrement])
+
+
+@pytest.mark.parametrize("numero", [1, 22, 23, 999])
+def test_comparateur_accepte_numero_inventaire(
+    tmp_path,
+    numero,
+):
+    cle = f"{numero:03d}_exemple"
+    nom = f"{cle}.sql"
+
+    migration = Migration(
+        numero=numero,
+        nom=nom,
+        chemin=tmp_path / nom,
+        checksum_sha256="a" * 64,
+    )
+
+    assert comparer_migrations([migration], []) == [
+        {
+            "migration_key": cle,
+            "statut": "non_enregistree",
+        },
+    ]
+
+
+@pytest.mark.parametrize("numero", [1, 22, 23, 999])
+def test_comparateur_accepte_numero_registre(numero):
+    cle = f"{numero:03d}_exemple"
+
+    enregistrement = {
+        "migration_key": cle,
+        "file_path": f"database/{cle}.sql",
+        "checksum_sha256": "a" * 64,
+        "application_mode": (
+            "baseline" if numero <= 22 else "executed"
+        ),
+    }
+
+    assert comparer_migrations([], [enregistrement]) == [
+        {
+            "migration_key": cle,
+            "statut": "inconnue",
+        },
+    ]
+
+
+# ============================================================
+# EXCLUSION DES MIGRATIONS AUXILIAIRES DU COMPARATEUR
+# ============================================================
+
+
+@pytest.mark.parametrize("numero", [2, 23])
+def test_comparateur_refuse_auxiliaire_inventaire(
+    tmp_path,
+    numero,
+):
+    nom = f"{numero:03d}_exemple_test_grants.sql"
+
+    migration = Migration(
+        numero=numero,
+        nom=nom,
+        chemin=tmp_path / nom,
+        checksum_sha256="a" * 64,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Migration auxiliaire interdite",
+    ):
+        comparer_migrations([migration], [])
+
+
+@pytest.mark.parametrize("numero", [2, 23])
+def test_comparateur_refuse_auxiliaire_registre(numero):
+    cle = f"{numero:03d}_exemple_test_grants"
+
+    enregistrement = {
+        "migration_key": cle,
+        "file_path": f"database/{cle}.sql",
+        "checksum_sha256": "a" * 64,
+        "application_mode": (
+            "baseline" if numero <= 22 else "executed"
+        ),
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="Migration auxiliaire interdite",
+    ):
+        comparer_migrations([], [enregistrement])
+
+
+@pytest.mark.parametrize(
+    "suffixe",
+    ["test", "grants", "test_grants_final", "test_grants_audit"],
+)
+def test_comparateur_accepte_suffixe_non_auxiliaire(
+    tmp_path,
+    suffixe,
+):
+    cle = f"023_exemple_{suffixe}"
+    nom = f"{cle}.sql"
+
+    migration = Migration(
+        numero=23,
+        nom=nom,
+        chemin=tmp_path / nom,
+        checksum_sha256="a" * 64,
+    )
+
+    enregistrement = {
+        "migration_key": cle,
+        "file_path": f"database/{nom}",
+        "checksum_sha256": "a" * 64,
+        "application_mode": "executed",
+    }
+
+    assert comparer_migrations(
+        [migration],
+        [enregistrement],
+    ) == [
+        {
+            "migration_key": cle,
+            "statut": "conforme",
+        },
+    ]
+
+
+# ============================================================
+# UNICITE NUMERIQUE DU REGISTRE
+# ============================================================
+
+
+@pytest.mark.parametrize("numero", [1, 22, 23, 999])
+def test_comparateur_refuse_doublon_numerique_registre(
+    numero,
+):
+    enregistrements = []
+
+    for suffixe in ("creation", "modification"):
+        cle = f"{numero:03d}_{suffixe}"
+
+        enregistrements.append(
+            {
+                "migration_key": cle,
+                "file_path": f"database/{cle}.sql",
+                "checksum_sha256": "a" * 64,
+                "application_mode": (
+                    "baseline" if numero <= 22 else "executed"
+                ),
+            }
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "Numéro de migration enregistré en double : "
+            f"{numero:03d}"
+        ),
+    ):
+        comparer_migrations([], enregistrements)
+
+
+@pytest.mark.parametrize(
+    "numeros",
+    [
+        (1, 22),
+        (22, 23),
+        (23, 999),
+        (999, 1),
+    ],
+)
+def test_comparateur_accepte_numeros_distincts_registre(
+    numeros,
+):
+    enregistrements = []
+
+    for numero in numeros:
+        cle = f"{numero:03d}_exemple"
+
+        enregistrements.append(
+            {
+                "migration_key": cle,
+                "file_path": f"database/{cle}.sql",
+                "checksum_sha256": "a" * 64,
+                "application_mode": (
+                    "baseline" if numero <= 22 else "executed"
+                ),
+            }
+        )
+
+    assert comparer_migrations([], enregistrements) == [
+        {
+            "migration_key": f"{numero:03d}_exemple",
+            "statut": "inconnue",
+        }
+        for numero in sorted(numeros)
+    ]
+
+
+@pytest.mark.parametrize("numero", [1, 22, 23, 999])
+def test_comparateur_priorite_doublon_identifiant_registre(
+    numero,
+):
+    cle = f"{numero:03d}_exemple"
+
+    enregistrement = {
+        "migration_key": cle,
+        "file_path": f"database/{cle}.sql",
+        "checksum_sha256": "a" * 64,
+        "application_mode": (
+            "baseline" if numero <= 22 else "executed"
+        ),
+    }
+
+    with pytest.raises(
+        ValueError,
+        match=f"Migration enregistrée en double : {cle}",
+    ):
+        comparer_migrations(
+            [],
+            [enregistrement, enregistrement.copy()],
+        )
+
+
+# ============================================================
+# COHERENCE DES MODES D'APPLICATION
+# ============================================================
+
+
+@pytest.mark.parametrize(
+    ("numero", "mode"),
+    [
+        (1, "baseline"),
+        (22, "baseline"),
+        (23, "executed"),
+        (999, "executed"),
+    ],
+)
+def test_comparateur_accepte_mode_coherent(numero, mode):
+    cle = f"{numero:03d}_exemple"
+
+    enregistrement = {
+        "migration_key": cle,
+        "file_path": f"database/{cle}.sql",
+        "checksum_sha256": "a" * 64,
+        "application_mode": mode,
+    }
+
+    assert comparer_migrations([], [enregistrement]) == [
+        {
+            "migration_key": cle,
+            "statut": "inconnue",
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("numero", "mode", "message"),
+    [
+        (1, "executed", "Mode incompatible avec la baseline"),
+        (22, "executed", "Mode incompatible avec la baseline"),
+        (
+            23,
+            "baseline",
+            "Mode incompatible avec le registre évolutif",
+        ),
+        (
+            999,
+            "baseline",
+            "Mode incompatible avec le registre évolutif",
+        ),
+    ],
+)
+def test_comparateur_refuse_mode_incoherent(
+    numero,
+    mode,
+    message,
+):
+    cle = f"{numero:03d}_exemple"
+
+    enregistrement = {
+        "migration_key": cle,
+        "file_path": f"database/{cle}.sql",
+        "checksum_sha256": "a" * 64,
+        "application_mode": mode,
+    }
+
+    with pytest.raises(
+        ValueError,
+        match=f"{message} : {cle}",
+    ):
+        comparer_migrations([], [enregistrement])
+
+
+@pytest.mark.parametrize("numero", [1, 22, 23, 999])
+def test_manifeste_accepte_mode_synthetique(
+    tmp_path,
+    numero,
+):
+    nom = f"{numero:03d}_exemple.sql"
+
+    migration = Migration(
+        numero=numero,
+        nom=nom,
+        chemin=tmp_path / nom,
+        checksum_sha256="a" * 64,
+    )
+
+    manifeste = {
+        nom: migration.checksum_sha256,
+    }
+
+    assert valider_manifeste_migrations(
+        [migration],
+        manifeste,
+    ) is None
