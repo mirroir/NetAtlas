@@ -1,17 +1,23 @@
 import hashlib
 import os
 from dataclasses import FrozenInstanceError, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from migration_manager import (
+    EntreeBaseline,
     ManifesteMigrations,
     Migration,
+    PlanBaseline,
     _lire_fichier_depuis_repertoire,
+    _valider_structure_plan_baseline,
+    _valider_structure_registre_baseline,
     calculer_checksum,
     capturer_manifeste_migrations,
     comparer_migrations,
+    construire_plan_baseline,
     decouvrir_migrations,
     lire_fichier_securise,
     lire_manifeste_migrations,
@@ -19,6 +25,7 @@ from migration_manager import (
     ouvrir_repertoire_securise,
     revalider_inventaire_migrations,
     revalider_manifeste_migrations,
+    revalider_plan_baseline,
     valider_manifeste_migrations,
     valider_perimetre_baseline,
 )
@@ -3503,3 +3510,1572 @@ def test_capturer_manifeste_migrations_format_historique():
         int(nom[:3])
         for nom, _ in reference.entrees
     ] == list(range(1, 23))
+
+def test_entree_baseline_structure():
+    entree = EntreeBaseline(
+        migration_key="001_exemple",
+        file_path="database/001_exemple.sql",
+        checksum_sha256="a" * 64,
+        application_mode="baseline",
+    )
+
+    assert entree.migration_key == "001_exemple"
+    assert entree.file_path == "database/001_exemple.sql"
+    assert entree.checksum_sha256 == "a" * 64
+    assert entree.application_mode == "baseline"
+
+
+@pytest.mark.parametrize(
+    ("attribut", "valeur"),
+    [
+        ("migration_key", "002_exemple"),
+        ("file_path", "database/002_exemple.sql"),
+        ("checksum_sha256", "b" * 64),
+        ("application_mode", "executed"),
+    ],
+)
+def test_entree_baseline_immuable(attribut, valeur):
+    entree = EntreeBaseline(
+        migration_key="001_exemple",
+        file_path="database/001_exemple.sql",
+        checksum_sha256="a" * 64,
+        application_mode="baseline",
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        setattr(entree, attribut, valeur)
+
+@pytest.fixture
+def plan_baseline_exemple(tmp_path):
+    repertoire = tmp_path / "database"
+
+    migration = Migration(
+        numero=1,
+        nom="001_exemple.sql",
+        chemin=repertoire / "001_exemple.sql",
+        checksum_sha256="a" * 64,
+    )
+
+    manifeste = ManifesteMigrations(
+        chemin=tmp_path / "migrations_sha256.txt",
+        checksum_sha256="b" * 64,
+        entrees=(
+            ("001_exemple.sql", "a" * 64),
+        ),
+    )
+
+    entree = EntreeBaseline(
+        migration_key="001_exemple",
+        file_path="database/001_exemple.sql",
+        checksum_sha256="a" * 64,
+        application_mode="baseline",
+    )
+
+    return PlanBaseline(
+        repertoire=repertoire,
+        manifeste=manifeste,
+        migrations=(migration,),
+        statut="a_inscrire",
+        inscriptions=(entree,),
+    )
+
+
+def test_plan_baseline_structure(
+    plan_baseline_exemple,
+    tmp_path,
+):
+    plan = plan_baseline_exemple
+
+    assert plan.repertoire == tmp_path / "database"
+    assert isinstance(plan.manifeste, ManifesteMigrations)
+    assert isinstance(plan.migrations, tuple)
+    assert isinstance(plan.inscriptions, tuple)
+
+    assert plan.statut == "a_inscrire"
+
+    assert len(plan.migrations) == 1
+    assert len(plan.inscriptions) == 1
+
+    assert isinstance(plan.migrations[0], Migration)
+    assert isinstance(plan.inscriptions[0], EntreeBaseline)
+
+    assert (
+        plan.migrations[0].checksum_sha256
+        == plan.inscriptions[0].checksum_sha256
+    )
+
+    assert plan.manifeste.entrees == (
+        ("001_exemple.sql", "a" * 64),
+    )
+
+@pytest.mark.parametrize(
+    ("attribut", "valeur"),
+    [
+        ("repertoire", Path("/autre")),
+        ("manifeste", None),
+        ("migrations", ()),
+        ("statut", "deja_conforme"),
+        ("inscriptions", ()),
+    ],
+)
+def test_plan_baseline_immuable(
+    plan_baseline_exemple,
+    attribut,
+    valeur,
+):
+    with pytest.raises(FrozenInstanceError):
+        setattr(
+            plan_baseline_exemple,
+            attribut,
+            valeur,
+        )
+
+@pytest.mark.parametrize(
+    ("objet", "attribut", "valeur"),
+    [
+        ("manifeste", "checksum_sha256", "c" * 64),
+        ("migration", "checksum_sha256", "c" * 64),
+        ("inscription", "application_mode", "executed"),
+    ],
+)
+def test_plan_baseline_objets_imbriques_immuables(
+    plan_baseline_exemple,
+    objet,
+    attribut,
+    valeur,
+):
+    objets = {
+        "manifeste": plan_baseline_exemple.manifeste,
+        "migration": plan_baseline_exemple.migrations[0],
+        "inscription": plan_baseline_exemple.inscriptions[0],
+    }
+
+    with pytest.raises(FrozenInstanceError):
+        setattr(
+            objets[objet],
+            attribut,
+            valeur,
+        )
+
+
+def test_plan_baseline_deja_conforme(
+    plan_baseline_exemple,
+):
+    plan = replace(
+        plan_baseline_exemple,
+        statut="deja_conforme",
+        inscriptions=(),
+    )
+
+    assert plan.statut == "deja_conforme"
+    assert plan.inscriptions == ()
+
+    assert plan.repertoire == (
+        plan_baseline_exemple.repertoire
+    )
+
+    assert plan.manifeste == (
+        plan_baseline_exemple.manifeste
+    )
+
+    assert plan.migrations == (
+        plan_baseline_exemple.migrations
+    )
+
+    assert plan_baseline_exemple.statut == "a_inscrire"
+    assert len(plan_baseline_exemple.inscriptions) == 1
+
+
+@pytest.fixture
+def environnement_baseline(tmp_path):
+    repertoire = tmp_path / "database"
+    repertoire.mkdir()
+
+    chemin_manifeste = tmp_path / "migrations_sha256.txt"
+
+    lignes = []
+    enregistrements = []
+
+    for numero in range(1, 23):
+        nom = f"{numero:03d}_exemple.sql"
+        chemin = repertoire / nom
+
+        contenu = f"SELECT {numero};\n".encode("ascii")
+
+        chemin.write_bytes(contenu)
+
+        checksum = hashlib.sha256(contenu).hexdigest()
+
+        lignes.append(
+            f"{checksum}  database/{nom}\n"
+        )
+
+        enregistrements.append(
+            {
+                "migration_key": nom.removesuffix(".sql"),
+                "file_path": f"database/{nom}",
+                "checksum_sha256": checksum,
+                "application_mode": "baseline",
+            }
+        )
+
+    chemin_manifeste.write_bytes(
+        "".join(lignes).encode("ascii"),
+    )
+
+    return repertoire, chemin_manifeste, enregistrements
+
+
+def test_construire_plan_baseline_registre_vide(
+    environnement_baseline,
+):
+    repertoire, chemin_manifeste, attendus = (
+        environnement_baseline
+    )
+
+    plan = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        [],
+    )
+
+    assert isinstance(plan, PlanBaseline)
+    assert plan.statut == "a_inscrire"
+    assert plan.repertoire == repertoire.absolute()
+    assert plan.manifeste.chemin == chemin_manifeste.absolute()
+
+    assert isinstance(plan.migrations, tuple)
+    assert isinstance(plan.inscriptions, tuple)
+
+    assert len(plan.migrations) == 22
+    assert len(plan.inscriptions) == 22
+
+    assert [
+        migration.numero
+        for migration in plan.migrations
+    ] == list(range(1, 23))
+
+    assert plan.inscriptions == tuple(
+        EntreeBaseline(**enregistrement)
+        for enregistrement in attendus
+    )
+
+
+def test_construire_plan_baseline_registre_conforme(
+    environnement_baseline,
+):
+    repertoire, chemin_manifeste, enregistrements = (
+        environnement_baseline
+    )
+
+    plan = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        enregistrements,
+    )
+
+    assert plan.statut == "deja_conforme"
+    assert plan.inscriptions == ()
+    assert len(plan.migrations) == 22
+    assert len(plan.manifeste.entrees) == 22
+
+
+@pytest.mark.parametrize("nombre", [1, 11, 21])
+def test_construire_plan_baseline_registre_partiel(
+    environnement_baseline,
+    nombre,
+):
+    repertoire, chemin_manifeste, enregistrements = (
+        environnement_baseline
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Registre historique partiellement renseigné",
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            enregistrements[:nombre],
+        )
+
+
+@pytest.mark.parametrize("mode", ["executed", "mixte"])
+def test_construire_plan_baseline_mode_incompatible(
+    environnement_baseline,
+    mode,
+):
+    repertoire, chemin_manifeste, enregistrements = (
+        environnement_baseline
+    )
+
+    if mode == "executed":
+        for enregistrement in enregistrements:
+            enregistrement["application_mode"] = "executed"
+
+    else:
+        enregistrements[0]["application_mode"] = "executed"
+
+    with pytest.raises(
+        ValueError,
+        match="Mode incompatible avec la baseline",
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            enregistrements,
+        )
+
+
+@pytest.mark.parametrize("indice", [0, 21])
+def test_construire_plan_baseline_empreinte_divergente(
+    environnement_baseline,
+    indice,
+):
+    repertoire, chemin_manifeste, enregistrements = (
+        environnement_baseline
+    )
+
+    enregistrements[indice]["checksum_sha256"] = "0" * 64
+
+    with pytest.raises(
+        ValueError,
+        match="integrite_invalide",
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            enregistrements,
+        )
+
+
+def test_construire_plan_baseline_migration_inconnue(
+    environnement_baseline,
+):
+    repertoire, chemin_manifeste, _ = (
+        environnement_baseline
+    )
+
+    enregistrements = [
+        {
+            "migration_key": "023_inconnue",
+            "file_path": "database/023_inconnue.sql",
+            "checksum_sha256": "a" * 64,
+            "application_mode": "baseline",
+        }
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="023_inconnue.*inconnue",
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            enregistrements,
+        )
+
+
+@pytest.mark.parametrize("nombre", [0, 22])
+def test_construire_plan_baseline_sql_modifie(
+    environnement_baseline,
+    nombre,
+):
+    repertoire, chemin_manifeste, enregistrements = (
+        environnement_baseline
+    )
+
+    chemin = repertoire / "001_exemple.sql"
+
+    chemin.write_bytes(b"SELECT 999;\n")
+
+    with pytest.raises(
+        ValueError,
+        match="Manifeste non conforme",
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            enregistrements[:nombre],
+        )
+
+
+@pytest.mark.parametrize("nombre", [0, 22])
+def test_construire_plan_baseline_manifeste_invalide(
+    environnement_baseline,
+    nombre,
+):
+    repertoire, chemin_manifeste, enregistrements = (
+        environnement_baseline
+    )
+
+    chemin_manifeste.write_bytes(b"manifeste invalide\n")
+
+    with pytest.raises(
+        ValueError,
+        match="Ligne de manifeste invalide",
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            enregistrements[:nombre],
+        )
+
+
+@pytest.mark.parametrize("cible", ["sql", "manifeste"])
+def test_construire_plan_baseline_modification_concurrente(
+    environnement_baseline,
+    monkeypatch,
+    cible,
+):
+    repertoire, chemin_manifeste, _ = (
+        environnement_baseline
+    )
+
+    def valider_puis_modifier(migrations, manifeste):
+        valider_perimetre_baseline(
+            migrations,
+            manifeste,
+        )
+
+        if cible == "sql":
+            chemin = repertoire / "001_exemple.sql"
+            chemin.write_bytes(b"SELECT 999;\n")
+
+        else:
+            contenu = chemin_manifeste.read_bytes()
+
+            lignes = contenu.splitlines(keepends=True)
+
+            chemin_manifeste.write_bytes(
+                b"".join(reversed(lignes)),
+            )
+
+    monkeypatch.setattr(
+        "migration_manager.valider_perimetre_baseline",
+        valider_puis_modifier,
+    )
+
+    if cible == "sql":
+        message = "Migration modifiée depuis l'inventaire"
+
+    else:
+        message = "Manifeste modifié depuis sa capture"
+
+    with pytest.raises(
+        ValueError,
+        match=message,
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            [],
+        )
+
+
+def test_construire_plan_baseline_historique_reel():
+    racine = Path(__file__).resolve().parents[1]
+
+    repertoire = racine / "database"
+
+    chemin_manifeste = (
+        racine
+        / "docs"
+        / "audit"
+        / "migrations_sha256.txt"
+    )
+
+    plan = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        [],
+    )
+
+    assert plan.statut == "a_inscrire"
+    assert len(plan.migrations) == 22
+    assert len(plan.inscriptions) == 22
+
+    assert plan.inscriptions[0].migration_key == (
+        "001_create_webauthn_credentials"
+    )
+
+    assert plan.inscriptions[-1].migration_key == (
+        "022_create_schema_migrations"
+    )
+
+    assert plan.manifeste.checksum_sha256 == (
+        hashlib.sha256(
+            lire_fichier_securise(chemin_manifeste),
+        ).hexdigest()
+    )
+
+    assert all(
+        entree.application_mode == "baseline"
+        for entree in plan.inscriptions
+    )
+
+    assert {
+        f"{entree.migration_key}.sql": entree.checksum_sha256
+        for entree in plan.inscriptions
+    } == dict(plan.manifeste.entrees)
+
+
+@pytest.mark.parametrize(
+    "registre",
+    [
+        None,
+        {},
+        (),
+        "",
+        "registre",
+        False,
+        True,
+        0,
+        22,
+        set(),
+    ],
+)
+def test_structure_registre_baseline_type_invalide(
+    registre,
+):
+    with pytest.raises(
+        TypeError,
+        match="Le registre des migrations doit être une liste",
+    ):
+        _valider_structure_registre_baseline(
+            registre,
+        )
+
+
+@pytest.mark.parametrize(
+    "enregistrement",
+    [
+        None,
+        [],
+        (),
+        "",
+        False,
+        0,
+        set(),
+    ],
+)
+def test_structure_registre_baseline_entree_invalide(
+    environnement_baseline,
+    enregistrement,
+):
+    _, _, enregistrements = environnement_baseline
+
+    registre = [
+        enregistrements[0],
+        enregistrement,
+    ]
+
+    with pytest.raises(
+        TypeError,
+        match="Enregistrement de migration invalide : 2",
+    ):
+        _valider_structure_registre_baseline(
+            registre,
+        )
+
+
+@pytest.mark.parametrize(
+    "champ",
+    [
+        "migration_key",
+        "file_path",
+        "checksum_sha256",
+        "application_mode",
+    ],
+)
+def test_structure_registre_baseline_champ_manquant(
+    environnement_baseline,
+    champ,
+):
+    _, _, enregistrements = environnement_baseline
+
+    enregistrement = enregistrements[0].copy()
+
+    del enregistrement[champ]
+
+    with pytest.raises(
+        ValueError,
+        match="Champs obligatoires manquants",
+    ):
+        _valider_structure_registre_baseline(
+            [enregistrement],
+        )
+
+
+@pytest.mark.parametrize(
+    "champ",
+    [
+        "id",
+        "statut",
+        "champ_inconnu",
+    ],
+)
+def test_structure_registre_baseline_champ_interdit(
+    environnement_baseline,
+    champ,
+):
+    _, _, enregistrements = environnement_baseline
+
+    enregistrement = enregistrements[0].copy()
+
+    enregistrement[champ] = "valeur_inattendue"
+
+    with pytest.raises(
+        ValueError,
+        match="Champs non autorisés",
+    ):
+        _valider_structure_registre_baseline(
+            [enregistrement],
+        )
+
+
+@pytest.mark.parametrize(
+    "champ",
+    [
+        "migration_key",
+        "file_path",
+        "checksum_sha256",
+        "application_mode",
+    ],
+)
+@pytest.mark.parametrize(
+    "valeur",
+    [
+        None,
+        False,
+        123,
+        [],
+        {},
+        b"exemple",
+    ],
+)
+def test_structure_registre_baseline_type_champ_invalide(
+    environnement_baseline,
+    champ,
+    valeur,
+):
+    _, _, enregistrements = environnement_baseline
+
+    enregistrement = enregistrements[0].copy()
+
+    enregistrement[champ] = valeur
+
+    with pytest.raises(
+        TypeError,
+        match=f"Type de champ invalide : {champ}",
+    ):
+        _valider_structure_registre_baseline(
+            [enregistrement],
+        )
+
+
+def test_structure_registre_baseline_applied_at(
+    environnement_baseline,
+):
+    _, _, enregistrements = environnement_baseline
+
+    enregistrement = enregistrements[0].copy()
+
+    date_application = datetime(
+        2026,
+        1,
+        1,
+        12,
+        0,
+        tzinfo=UTC,
+    )
+
+    enregistrement["applied_at"] = date_application
+
+    registre = _valider_structure_registre_baseline(
+        [enregistrement],
+    )
+
+    assert registre == [enregistrement]
+    assert registre[0]["applied_at"] == date_application
+    assert registre[0] is not enregistrement
+
+
+def test_structure_registre_baseline_vide():
+    enregistrements = []
+
+    registre = _valider_structure_registre_baseline(
+        enregistrements,
+    )
+
+    assert registre == []
+    assert type(registre) is list
+    assert registre is not enregistrements
+
+
+def test_structure_registre_baseline_copie_independante(
+    environnement_baseline,
+):
+    _, _, enregistrements = environnement_baseline
+
+    attendus = [
+        enregistrement.copy()
+        for enregistrement in enregistrements
+    ]
+
+    registre = _valider_structure_registre_baseline(
+        enregistrements,
+    )
+
+    assert registre == attendus
+    assert registre is not enregistrements
+
+    for original, copie in zip(
+        enregistrements,
+        registre,
+        strict=True,
+    ):
+        assert copie is not original
+
+    enregistrements[0]["application_mode"] = "executed"
+    enregistrements[1]["checksum_sha256"] = "0" * 64
+
+    enregistrements.clear()
+
+    assert len(registre) == 22
+    assert registre == attendus
+
+    assert registre[0]["application_mode"] == "baseline"
+
+
+@pytest.mark.parametrize(
+    ("registre", "exception", "message"),
+    [
+        (
+            {},
+            TypeError,
+            "Le registre des migrations doit être une liste",
+        ),
+        (
+            [None],
+            TypeError,
+            "Enregistrement de migration invalide",
+        ),
+        (
+            [{}],
+            ValueError,
+            "Champs obligatoires manquants",
+        ),
+        (
+            [
+                {
+                    "migration_key": "001_exemple",
+                    "file_path": "database/001_exemple.sql",
+                    "checksum_sha256": "a" * 64,
+                    "application_mode": "baseline",
+                    "champ_inconnu": True,
+                }
+            ],
+            ValueError,
+            "Champs non autorisés",
+        ),
+    ],
+)
+def test_construire_plan_baseline_structure_invalide(
+    environnement_baseline,
+    registre,
+    exception,
+    message,
+):
+    repertoire, chemin_manifeste, _ = (
+        environnement_baseline
+    )
+
+    with pytest.raises(
+        exception,
+        match=message,
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            registre,
+        )
+
+
+@pytest.mark.parametrize(
+    ("cible", "message"),
+    [
+        (
+            "sql",
+            "Manifeste non conforme",
+        ),
+        (
+            "manifeste",
+            "Ligne de manifeste invalide",
+        ),
+    ],
+)
+def test_construire_plan_baseline_integrite_prioritaire(
+    environnement_baseline,
+    cible,
+    message,
+):
+    repertoire, chemin_manifeste, _ = (
+        environnement_baseline
+    )
+
+    if cible == "sql":
+        chemin = repertoire / "001_exemple.sql"
+        chemin.write_bytes(b"SELECT 999;\n")
+
+    else:
+        chemin_manifeste.write_bytes(
+            b"manifeste invalide\n",
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=message,
+    ):
+        construire_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            {},
+        )
+
+@pytest.fixture
+def plan_baseline_revalidation(environnement_baseline):
+    repertoire, chemin_manifeste, _ = (
+        environnement_baseline
+    )
+
+    return construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        [],
+    )
+
+
+@pytest.mark.parametrize("nombre", [0, 22])
+def test_revalider_plan_baseline_nominal(
+    environnement_baseline,
+    nombre,
+):
+    repertoire, chemin_manifeste, enregistrements = (
+        environnement_baseline
+    )
+
+    registre = enregistrements[:nombre]
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        registre,
+    )
+
+    actuel = revalider_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        initial,
+        registre,
+    )
+
+    assert actuel == initial
+    assert actuel is not initial
+    assert actuel.manifeste is not initial.manifeste
+    assert actuel.migrations is not initial.migrations
+
+    if nombre == 0:
+        assert actuel.statut == "a_inscrire"
+        assert len(actuel.inscriptions) == 22
+
+    else:
+        assert actuel.statut == "deja_conforme"
+        assert actuel.inscriptions == ()
+
+
+@pytest.mark.parametrize(
+    ("attribut", "valeur", "message"),
+    [
+        (
+            None,
+            {},
+            "Référence de plan baseline invalide",
+        ),
+        (
+            "repertoire",
+            "database",
+            "Type de répertoire du plan invalide",
+        ),
+        (
+            "manifeste",
+            None,
+            "Référence de manifeste du plan invalide",
+        ),
+        (
+            "migrations",
+            [],
+            "Structure de l'inventaire du plan invalide",
+        ),
+        (
+            "statut",
+            True,
+            "Type de statut du plan invalide",
+        ),
+        (
+            "inscriptions",
+            [],
+            "Structure des inscriptions du plan invalide",
+        ),
+    ],
+)
+def test_structure_plan_baseline_attribut_invalide(
+    plan_baseline_revalidation,
+    attribut,
+    valeur,
+    message,
+):
+    if attribut is None:
+        reference = valeur
+
+    else:
+        reference = replace(
+            plan_baseline_revalidation,
+            **{attribut: valeur},
+        )
+
+    with pytest.raises(
+        TypeError,
+        match=message,
+    ):
+        _valider_structure_plan_baseline(reference)
+
+
+@pytest.mark.parametrize(
+    ("attribut", "valeur", "exception", "message"),
+    [
+        (
+            "chemin",
+            "migrations_sha256.txt",
+            TypeError,
+            "Type de chemin du manifeste invalide",
+        ),
+        (
+            "checksum_sha256",
+            None,
+            TypeError,
+            "Type d'empreinte du manifeste invalide",
+        ),
+        (
+            "entrees",
+            [],
+            TypeError,
+            "Structure des entrées du manifeste invalide",
+        ),
+        (
+            "entrees",
+            ([],),
+            TypeError,
+            "Type d'entrée du manifeste invalide",
+        ),
+        (
+            "entrees",
+            ((),),
+            ValueError,
+            "Entrée du manifeste incomplète ou excessive",
+        ),
+        (
+            "entrees",
+            (("001_exemple.sql",),),
+            ValueError,
+            "Entrée du manifeste incomplète ou excessive",
+        ),
+        (
+            "entrees",
+            (("001_exemple.sql", "a" * 64, "exces"),),
+            ValueError,
+            "Entrée du manifeste incomplète ou excessive",
+        ),
+        (
+            "entrees",
+            ((True, "a" * 64),),
+            TypeError,
+            "Type de valeur du manifeste invalide",
+        ),
+        (
+            "entrees",
+            (("001_exemple.sql", None),),
+            TypeError,
+            "Type de valeur du manifeste invalide",
+        ),
+    ],
+)
+def test_structure_plan_baseline_manifeste_invalide(
+    plan_baseline_revalidation,
+    attribut,
+    valeur,
+    exception,
+    message,
+):
+    initial = plan_baseline_revalidation
+
+    manifeste = replace(
+        initial.manifeste,
+        **{attribut: valeur},
+    )
+
+    reference = replace(
+        initial,
+        manifeste=manifeste,
+    )
+
+    with pytest.raises(
+        exception,
+        match=message,
+    ):
+        _valider_structure_plan_baseline(reference)
+
+
+@pytest.mark.parametrize(
+    ("attribut", "valeur", "message"),
+    [
+        (
+            None,
+            {},
+            "Type de migration du plan invalide",
+        ),
+        (
+            "numero",
+            True,
+            "Type de numéro de migration invalide",
+        ),
+        (
+            "numero",
+            1.0,
+            "Type de numéro de migration invalide",
+        ),
+        (
+            "numero",
+            "001",
+            "Type de numéro de migration invalide",
+        ),
+        (
+            "nom",
+            None,
+            "Type de nom de migration invalide",
+        ),
+        (
+            "chemin",
+            "database/001_exemple.sql",
+            "Type de chemin de migration invalide",
+        ),
+        (
+            "checksum_sha256",
+            b"empreinte",
+            "Type d'empreinte de migration invalide",
+        ),
+    ],
+)
+def test_structure_plan_baseline_migration_invalide(
+    plan_baseline_revalidation,
+    attribut,
+    valeur,
+    message,
+):
+    initial = plan_baseline_revalidation
+
+    if attribut is None:
+        migration = valeur
+
+    else:
+        migration = replace(
+            initial.migrations[0],
+            **{attribut: valeur},
+        )
+
+    reference = replace(
+        initial,
+        migrations=(migration,) + initial.migrations[1:],
+    )
+
+    if attribut == "numero" and type(valeur) in (bool, float):
+        assert reference == initial
+
+    with pytest.raises(
+        TypeError,
+        match=message,
+    ):
+        _valider_structure_plan_baseline(reference)
+
+
+@pytest.mark.parametrize(
+    ("attribut", "valeur", "message"),
+    [
+        (
+            None,
+            {},
+            "Type d'inscription du plan invalide",
+        ),
+        (
+            "migration_key",
+            1,
+            "Type de champ d'inscription invalide : migration_key",
+        ),
+        (
+            "file_path",
+            Path("database/001_exemple.sql"),
+            "Type de champ d'inscription invalide : file_path",
+        ),
+        (
+            "checksum_sha256",
+            None,
+            "Type de champ d'inscription invalide : checksum_sha256",
+        ),
+        (
+            "application_mode",
+            True,
+            "Type de champ d'inscription invalide : application_mode",
+        ),
+    ],
+)
+def test_structure_plan_baseline_inscription_invalide(
+    plan_baseline_revalidation,
+    attribut,
+    valeur,
+    message,
+):
+    initial = plan_baseline_revalidation
+
+    if attribut is None:
+        inscription = valeur
+
+    else:
+        inscription = replace(
+            initial.inscriptions[0],
+            **{attribut: valeur},
+        )
+
+    reference = replace(
+        initial,
+        inscriptions=(
+            (inscription,) + initial.inscriptions[1:]
+        ),
+    )
+
+    with pytest.raises(
+        TypeError,
+        match=message,
+    ):
+        _valider_structure_plan_baseline(reference)
+
+
+@pytest.mark.parametrize(
+    ("cible", "message"),
+    [
+        (
+            "repertoire",
+            "Répertoire du plan baseline incohérent",
+        ),
+        (
+            "manifeste",
+            "Chemin du manifeste du plan incohérent",
+        ),
+    ],
+)
+def test_revalider_plan_baseline_chemin_incoherent(
+    environnement_baseline,
+    plan_baseline_revalidation,
+    cible,
+    message,
+):
+    repertoire, chemin_manifeste, _ = (
+        environnement_baseline
+    )
+
+    initial = plan_baseline_revalidation
+
+    if cible == "repertoire":
+        reference = replace(
+            initial,
+            repertoire=repertoire / "autre",
+        )
+
+    else:
+        manifeste = replace(
+            initial.manifeste,
+            chemin=chemin_manifeste.with_name("autre.txt"),
+        )
+
+        reference = replace(
+            initial,
+            manifeste=manifeste,
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=message,
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            reference,
+            [],
+        )
+
+
+@pytest.mark.parametrize(
+    ("cible", "message"),
+    [
+        (
+            "empreinte_manifeste",
+            "Manifeste modifié depuis la construction du plan",
+        ),
+        (
+            "entrees_manifeste",
+            "Manifeste modifié depuis la construction du plan",
+        ),
+        (
+            "migrations",
+            "Inventaire modifié depuis la construction du plan",
+        ),
+        (
+            "statut",
+            "État du registre modifié depuis la construction du plan",
+        ),
+        (
+            "inscriptions",
+            "Inscriptions du plan baseline incohérentes",
+        ),
+    ],
+)
+def test_revalider_plan_baseline_valeur_alteree(
+    environnement_baseline,
+    plan_baseline_revalidation,
+    cible,
+    message,
+):
+    repertoire, chemin_manifeste, _ = (
+        environnement_baseline
+    )
+
+    initial = plan_baseline_revalidation
+
+    if cible == "empreinte_manifeste":
+        manifeste = replace(
+            initial.manifeste,
+            checksum_sha256="0" * 64,
+        )
+
+        reference = replace(
+            initial,
+            manifeste=manifeste,
+        )
+
+    elif cible == "entrees_manifeste":
+        manifeste = replace(
+            initial.manifeste,
+            entrees=initial.manifeste.entrees[1:],
+        )
+
+        reference = replace(
+            initial,
+            manifeste=manifeste,
+        )
+
+    elif cible == "migrations":
+        reference = replace(
+            initial,
+            migrations=initial.migrations[1:],
+        )
+
+    elif cible == "statut":
+        reference = replace(
+            initial,
+            statut="statut_inconnu",
+        )
+
+    else:
+        reference = replace(
+            initial,
+            inscriptions=initial.inscriptions[1:],
+        )
+
+    _valider_structure_plan_baseline(reference)
+
+    with pytest.raises(
+        ValueError,
+        match=message,
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            reference,
+            [],
+        )
+
+
+@pytest.mark.parametrize(
+    ("nombre_initial", "nombre_actuel"),
+    [
+        (0, 22),
+        (22, 0),
+    ],
+)
+def test_revalider_plan_baseline_registre_modifie(
+    environnement_baseline,
+    nombre_initial,
+    nombre_actuel,
+):
+    repertoire, chemin_manifeste, enregistrements = (
+        environnement_baseline
+    )
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        enregistrements[:nombre_initial],
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="État du registre modifié depuis la construction du plan",
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            initial,
+            enregistrements[:nombre_actuel],
+        )
+
+
+@pytest.mark.parametrize(
+    ("cible", "exception", "message"),
+    [
+        (
+            "partiel",
+            ValueError,
+            "Registre historique partiellement renseigné",
+        ),
+        (
+            "empreinte",
+            ValueError,
+            "integrite_invalide",
+        ),
+        (
+            "mode",
+            ValueError,
+            "Mode incompatible avec la baseline",
+        ),
+        (
+            "structure",
+            TypeError,
+            "Le registre des migrations doit être une liste",
+        ),
+    ],
+)
+def test_revalider_plan_baseline_registre_incompatible(
+    environnement_baseline,
+    plan_baseline_revalidation,
+    cible,
+    exception,
+    message,
+):
+    repertoire, chemin_manifeste, enregistrements = (
+        environnement_baseline
+    )
+
+    if cible == "partiel":
+        registre = enregistrements[:11]
+
+    elif cible == "empreinte":
+        registre = enregistrements
+        registre[0]["checksum_sha256"] = "0" * 64
+
+    elif cible == "mode":
+        registre = enregistrements
+        registre[0]["application_mode"] = "executed"
+
+    else:
+        registre = {}
+
+    with pytest.raises(
+        exception,
+        match=message,
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            plan_baseline_revalidation,
+            registre,
+        )
+
+
+@pytest.mark.parametrize(
+    ("cible", "message"),
+    [
+        (
+            "sql",
+            "Manifeste non conforme",
+        ),
+        (
+            "suppression",
+            "Manifeste non conforme",
+        ),
+        (
+            "ajout",
+            "Manifeste non conforme",
+        ),
+        (
+            "manifeste",
+            "Manifeste modifié depuis la construction du plan",
+        ),
+        (
+            "sql_et_manifeste",
+            "Manifeste modifié depuis la construction du plan",
+        ),
+    ],
+)
+def test_revalider_plan_baseline_fichiers_modifies(
+    environnement_baseline,
+    plan_baseline_revalidation,
+    cible,
+    message,
+):
+    repertoire, chemin_manifeste, _ = (
+        environnement_baseline
+    )
+
+    chemin_sql = repertoire / "001_exemple.sql"
+
+    if cible == "sql":
+        chemin_sql.write_bytes(b"SELECT 999;\n")
+
+    elif cible == "suppression":
+        chemin_sql.unlink()
+
+    elif cible == "ajout":
+        chemin = repertoire / "023_exemple.sql"
+        chemin.write_bytes(b"SELECT 23;\n")
+
+    elif cible == "manifeste":
+        lignes = chemin_manifeste.read_bytes().splitlines(
+            keepends=True,
+        )
+
+        chemin_manifeste.write_bytes(
+            b"".join(reversed(lignes)),
+        )
+
+    else:
+        ancien_checksum = calculer_checksum(chemin_sql)
+
+        chemin_sql.write_bytes(b"SELECT 999;\n")
+
+        nouveau_checksum = calculer_checksum(chemin_sql)
+
+        contenu = chemin_manifeste.read_bytes()
+
+        chemin_manifeste.write_bytes(
+            contenu.replace(
+                ancien_checksum.encode("ascii"),
+                nouveau_checksum.encode("ascii"),
+            ),
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=message,
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            plan_baseline_revalidation,
+            [],
+        )
+
+
+def test_revalider_plan_baseline_refus_avant_reconstruction(
+    environnement_baseline,
+    plan_baseline_revalidation,
+    monkeypatch,
+):
+    repertoire, chemin_manifeste, _ = (
+        environnement_baseline
+    )
+
+    initial = plan_baseline_revalidation
+
+    migration = replace(
+        initial.migrations[0],
+        numero=True,
+    )
+
+    reference = replace(
+        initial,
+        migrations=(migration,) + initial.migrations[1:],
+    )
+
+    assert reference == initial
+
+    constructeur = MagicMock()
+
+    monkeypatch.setattr(
+        "migration_manager.construire_plan_baseline",
+        constructeur,
+    )
+
+    with pytest.raises(
+        TypeError,
+        match="Type de numéro de migration invalide",
+    ):
+        revalider_plan_baseline(
+            repertoire,
+            chemin_manifeste,
+            reference,
+            [],
+        )
+
+    constructeur.assert_not_called()
+
+
+def test_revalider_plan_baseline_historique_reel():
+    racine = Path(__file__).resolve().parents[1]
+
+    repertoire = racine / "database"
+
+    chemin_manifeste = (
+        racine
+        / "docs"
+        / "audit"
+        / "migrations_sha256.txt"
+    )
+
+    initial = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        [],
+    )
+
+    actuel = revalider_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        initial,
+        [],
+    )
+
+    assert actuel == initial
+    assert actuel is not initial
+    assert actuel.statut == "a_inscrire"
+
+    assert len(actuel.migrations) == 22
+    assert len(actuel.inscriptions) == 22
+    assert len(actuel.manifeste.entrees) == 22
+
+    assert actuel.manifeste.checksum_sha256 == (
+        calculer_checksum(chemin_manifeste)
+    )
+
+    assert all(
+        entree.application_mode == "baseline"
+        for entree in actuel.inscriptions
+    )

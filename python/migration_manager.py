@@ -32,6 +32,27 @@ class ManifesteMigrations:
     entrees: tuple[tuple[str, str], ...]
 
 
+@dataclass(frozen=True)
+class EntreeBaseline:
+    """Description immuable d'une inscription historique."""
+
+    migration_key: str
+    file_path: str
+    checksum_sha256: str
+    application_mode: str
+
+
+@dataclass(frozen=True)
+class PlanBaseline:
+    """Description immuable d'un plan de baseline historique."""
+
+    repertoire: Path
+    manifeste: ManifesteMigrations
+    migrations: tuple[Migration, ...]
+    statut: str
+    inscriptions: tuple[EntreeBaseline, ...]
+
+
 def ouvrir_repertoire_securise(repertoire: Path) -> int:
     """Ouvre un répertoire sans suivre de liens symboliques."""
 
@@ -808,3 +829,335 @@ def valider_perimetre_baseline(
                 for numero in numeros_supplementaires
             )
         )
+
+
+def _valider_structure_registre_baseline(
+    enregistrements: list[dict],
+) -> list[dict]:
+    """Valide et copie les données du registre historique."""
+
+    if type(enregistrements) is not list:
+        raise TypeError(
+            "Le registre des migrations doit être une liste"
+        )
+
+    champs_obligatoires = {
+        "migration_key",
+        "file_path",
+        "checksum_sha256",
+        "application_mode",
+    }
+
+    champs_autorises = champs_obligatoires | {
+        "applied_at",
+    }
+
+    registre = []
+
+    for indice, enregistrement in enumerate(
+        enregistrements,
+        start=1,
+    ):
+        if type(enregistrement) is not dict:
+            raise TypeError(
+                f"Enregistrement de migration invalide : {indice}"
+            )
+
+        copie = enregistrement.copy()
+
+        champs = set(copie)
+
+        if not champs_obligatoires.issubset(champs):
+            raise ValueError(
+                f"Champs obligatoires manquants : "
+                f"enregistrement {indice}"
+            )
+
+        if not champs.issubset(champs_autorises):
+            raise ValueError(
+                f"Champs non autorisés : "
+                f"enregistrement {indice}"
+            )
+
+        for champ in sorted(champs_obligatoires):
+            if type(copie[champ]) is not str:
+                raise TypeError(
+                    f"Type de champ invalide : {champ} "
+                    f"(enregistrement {indice})"
+                )
+
+        registre.append(copie)
+
+    return registre
+
+
+def construire_plan_baseline(
+    repertoire: Path,
+    chemin_manifeste: Path,
+    enregistrements: list[dict],
+) -> PlanBaseline:
+    """Construit un plan historique sans effectuer d'écriture SQL."""
+
+    repertoire = Path(repertoire).absolute()
+    chemin_manifeste = Path(chemin_manifeste).absolute()
+
+    migrations = decouvrir_migrations(repertoire)
+
+    manifeste = capturer_manifeste_migrations(
+        chemin_manifeste,
+    )
+
+    valider_perimetre_baseline(
+        migrations,
+        dict(manifeste.entrees),
+    )
+
+    enregistrements = _valider_structure_registre_baseline(
+        enregistrements,
+    )
+
+    resultats = comparer_migrations(
+        migrations,
+        enregistrements,
+    )
+
+    for resultat in resultats:
+        cle = resultat["migration_key"]
+        statut = resultat["statut"]
+
+        if statut not in {
+            "conforme",
+            "non_enregistree",
+        }:
+            raise ValueError(
+                f"Registre incompatible avec la baseline : "
+                f"{cle} ({statut})"
+            )
+
+    if not enregistrements:
+        statut_plan = "a_inscrire"
+
+        inscriptions = tuple(
+            EntreeBaseline(
+                migration_key=migration.nom.removesuffix(".sql"),
+                file_path=f"database/{migration.nom}",
+                checksum_sha256=migration.checksum_sha256,
+                application_mode="baseline",
+            )
+            for migration in migrations
+        )
+
+    else:
+        if len(enregistrements) != len(migrations):
+            raise ValueError(
+                "Registre historique partiellement renseigné"
+            )
+
+        for enregistrement in enregistrements:
+            if enregistrement["application_mode"] != "baseline":
+                raise ValueError(
+                    "Mode incompatible avec la baseline : "
+                    f"{enregistrement['migration_key']}"
+                )
+
+        statut_plan = "deja_conforme"
+        inscriptions = ()
+
+    revalider_inventaire_migrations(
+        repertoire,
+        migrations,
+    )
+
+    revalider_manifeste_migrations(
+        chemin_manifeste,
+        manifeste,
+    )
+
+    return PlanBaseline(
+        repertoire=repertoire,
+        manifeste=manifeste,
+        migrations=tuple(migrations),
+        statut=statut_plan,
+        inscriptions=inscriptions,
+    )
+
+
+def _valider_structure_plan_baseline(
+    reference: PlanBaseline,
+) -> None:
+    """Contrôle strictement la structure d'un plan historique."""
+
+    if type(reference) is not PlanBaseline:
+        raise TypeError(
+            "Référence de plan baseline invalide"
+        )
+
+    type_chemin = type(Path())
+
+    if type(reference.repertoire) is not type_chemin:
+        raise TypeError(
+            "Type de répertoire du plan invalide"
+        )
+
+    if type(reference.manifeste) is not ManifesteMigrations:
+        raise TypeError(
+            "Référence de manifeste du plan invalide"
+        )
+
+    manifeste = reference.manifeste
+
+    if type(manifeste.chemin) is not type_chemin:
+        raise TypeError(
+            "Type de chemin du manifeste invalide"
+        )
+
+    if type(manifeste.checksum_sha256) is not str:
+        raise TypeError(
+            "Type d'empreinte du manifeste invalide"
+        )
+
+    if type(manifeste.entrees) is not tuple:
+        raise TypeError(
+            "Structure des entrées du manifeste invalide"
+        )
+
+    for indice, entree in enumerate(
+        manifeste.entrees,
+        start=1,
+    ):
+        if type(entree) is not tuple:
+            raise TypeError(
+                f"Type d'entrée du manifeste invalide : {indice}"
+            )
+
+        if len(entree) != 2:
+            raise ValueError(
+                f"Entrée du manifeste incomplète ou excessive : "
+                f"{indice}"
+            )
+
+        for valeur in entree:
+            if type(valeur) is not str:
+                raise TypeError(
+                    f"Type de valeur du manifeste invalide : "
+                    f"{indice}"
+                )
+
+    if type(reference.migrations) is not tuple:
+        raise TypeError(
+            "Structure de l'inventaire du plan invalide"
+        )
+
+    for indice, migration in enumerate(
+        reference.migrations,
+        start=1,
+    ):
+        if type(migration) is not Migration:
+            raise TypeError(
+                f"Type de migration du plan invalide : {indice}"
+            )
+
+        if type(migration.numero) is not int:
+            raise TypeError(
+                f"Type de numéro de migration invalide : {indice}"
+            )
+
+        if type(migration.nom) is not str:
+            raise TypeError(
+                f"Type de nom de migration invalide : {indice}"
+            )
+
+        if type(migration.chemin) is not type_chemin:
+            raise TypeError(
+                f"Type de chemin de migration invalide : {indice}"
+            )
+
+        if type(migration.checksum_sha256) is not str:
+            raise TypeError(
+                f"Type d'empreinte de migration invalide : {indice}"
+            )
+
+    if type(reference.statut) is not str:
+        raise TypeError(
+            "Type de statut du plan invalide"
+        )
+
+    if type(reference.inscriptions) is not tuple:
+        raise TypeError(
+            "Structure des inscriptions du plan invalide"
+        )
+
+    champs_inscription = (
+        "migration_key",
+        "file_path",
+        "checksum_sha256",
+        "application_mode",
+    )
+
+    for indice, inscription in enumerate(
+        reference.inscriptions,
+        start=1,
+    ):
+        if type(inscription) is not EntreeBaseline:
+            raise TypeError(
+                f"Type d'inscription du plan invalide : {indice}"
+            )
+
+        for champ in champs_inscription:
+            if type(getattr(inscription, champ)) is not str:
+                raise TypeError(
+                    f"Type de champ d'inscription invalide : "
+                    f"{champ} (inscription {indice})"
+                )
+
+
+def revalider_plan_baseline(
+    repertoire: Path,
+    chemin_manifeste: Path,
+    reference: PlanBaseline,
+    enregistrements: list[dict],
+) -> PlanBaseline:
+    """Revalide un plan historique à partir de données actualisées."""
+
+    _valider_structure_plan_baseline(reference)
+
+    repertoire = Path(repertoire).absolute()
+    chemin_manifeste = Path(chemin_manifeste).absolute()
+
+    if reference.repertoire != repertoire:
+        raise ValueError(
+            "Répertoire du plan baseline incohérent"
+        )
+
+    if reference.manifeste.chemin != chemin_manifeste:
+        raise ValueError(
+            "Chemin du manifeste du plan incohérent"
+        )
+
+    plan_actuel = construire_plan_baseline(
+        repertoire,
+        chemin_manifeste,
+        enregistrements,
+    )
+
+    if plan_actuel.manifeste != reference.manifeste:
+        raise ValueError(
+            "Manifeste modifié depuis la construction du plan"
+        )
+
+    if plan_actuel.migrations != reference.migrations:
+        raise ValueError(
+            "Inventaire modifié depuis la construction du plan"
+        )
+
+    if plan_actuel.statut != reference.statut:
+        raise ValueError(
+            "État du registre modifié depuis la construction du plan"
+        )
+
+    if plan_actuel.inscriptions != reference.inscriptions:
+        raise ValueError(
+            "Inscriptions du plan baseline incohérentes"
+        )
+
+    return plan_actuel
