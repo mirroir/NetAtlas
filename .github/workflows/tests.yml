@@ -402,6 +402,12 @@ jobs:
           $$;
           SQL
 
+      - name: Qualification des migrations PostgreSQL
+        timeout-minutes: 5
+        env:
+          PGPASSWORD: postgres
+        run: bash scripts/check_migrations_postgresql.sh ci normal
+
       - name: Tests applicatifs et couverture
         run: |
           python -m pytest -q \

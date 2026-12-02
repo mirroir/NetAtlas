@@ -135,3 +135,51 @@ Les résultats concernent le périmètre effectivement testé.
 
 Ils ne constituent ni une certification exhaustive de sécurité,
 ni une autorisation de déploiement en production.
+
+## 10. Jalon de qualification de la migration 024
+
+La migration évolutive 024 renforce la validation stricte
+des empreintes SHA-256 du registre PostgreSQL.
+
+Elle corrige la normalisation implicite associée au type
+CHAR(64), sans modification des migrations historiques.
+
+| Indicateur | Résultat |
+|---|---:|
+| Migrations historiques préservées | 22 |
+| Migrations évolutives qualifiées en laboratoire | 2 |
+| Empreintes SHA-256 conformes | 24/24 |
+| Scénarios comportementaux PostgreSQL | 15/15 |
+| Scénarios de sécurité PostgreSQL | 6/6 |
+| Qualification automatisée locale | 21/21 |
+| Exécutions finales complètes réussies | 2/2 |
+| Tests du gestionnaire de migrations | 613/613 |
+| Couverture ciblée instructions et branches | 100 % |
+| Qualité Bash et ShellCheck | Conforme |
+| Validation statique du workflow CI | 12/12 |
+| Bases temporaires résiduelles | 0 |
+
+La qualification automatisée couvre notamment la validation
+des empreintes, la conservation des données, l'atomicité
+transactionnelle et les permissions du registre.
+
+Son intégration au pipeline GitHub Actions est réalisée.
+La première exécution effective reste à confirmer.
+
+La validation globale des tests applicatifs confirme :
+
+| Indicateur | Résultat |
+|---|---:|
+| Tests automatisés Python | 1481/1481 |
+| Durée d'exécution | 46,64 secondes |
+| Instructions Python mesurées | 1724 |
+| Instructions non couvertes | 0 |
+| Couverture globale Python | 100 % |
+| Qualité Ruff | Conforme |
+| Intégrité post-tests des migrations | 24/24 |
+
+Les résultats concernent exclusivement le périmètre testé.
+
+Aucun déploiement TEST ou PROD n'est autorisé par ce jalon.
+
+La baseline officielle reste non inscrite.
